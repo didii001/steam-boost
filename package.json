@@ -1,0 +1,17 @@
+{
+  "name": "steam-hourboost",
+  "version": "1.0.0",
+  "description": "24/7 Steam Hour Booster for Render.com",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js"
+  },
+  "dependencies": {
+    "express": "^4.19.0",
+    "steam-totp": "^2.1.2",
+    "steam-user": "^5.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

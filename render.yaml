@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: steam-hourboost
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: STEAM_ACCOUNT_NAME
+        sync: false
+      - key: STEAM_PASSWORD
+        sync: false
+      - key: STEAM_APP_IDS
+        value: "3513350,4162040,4732690,4508340,4125930,730"
+      - key: STEAM_SHARED_SECRET
+        sync: false
