@@ -603,7 +603,7 @@
                             <div class="card-head">
                                 <h2>Резервная копия и Render Environment</h2>
                             </div>
-                            <p class="text-muted">Render Free стирает локальные файлы контейнера при каждом перезапуске. Панель автоматически хранит копию настроек в браузере, а чтобы всё (новые игры Steam, добавленные треки Spotify, таймер) поднималось само даже без открытия сайта — скопируйте <code>CLOUDDECK_CONFIG_B64</code> в Environment на Render (или подключите <code>CONFIG_GIST_ID</code> + <code>GITHUB_TOKEN</code>).</p>
+                            <p class="text-muted">Render Free стирает локальные файлы контейнера при каждом перезапуске. Панель автоматически хранит копию настроек в браузере, а для полной авто-синхронизации без ручных действий подключите приватный репозиторий <code>CONFIG_GITHUB_REPO</code> + <code>GITHUB_TOKEN</code> (или скопируйте <code>CLOUDDECK_CONFIG_B64</code> в Environment на Render).</p>
                             <p id="sys-persistence-status" class="field-hint"></p>
                             <div class="btn-row">
                                 <button type="button" id="sys-export-btn" class="btn btn-primary">Скачать бэкап (.json)</button>

@@ -287,6 +287,7 @@ function renderState(state) {
     const persistEl = $('sys-persistence-status');
     if (persistEl && state.persistence) {
         const srcMap = {
+            'github-repo': 'Авто-синхронизация GitHub Repo (приватный репозиторий) активна',
             gist: 'Авто-синхронизация GitHub Gist активна',
             upstash: 'Авто-синхронизация Upstash Redis активна',
             'env-b64': 'Загружено из CLOUDDECK_CONFIG_B64 (Render Env)',
@@ -294,10 +295,13 @@ function renderState(state) {
             defaults: 'Настройки по умолчанию (нет сохранённого бэкапа после рестарта)'
         };
         const label = srcMap[state.persistence.source] || state.persistence.source;
+        const remoteConfigured = state.persistence.remoteBackend && state.persistence.source !== state.persistence.remoteBackend
+            ? ` (облако ${state.persistence.remoteBackend} подключено)`
+            : '';
         const syncNote = state.persistence.lastRemoteError
             ? ` | Ошибка облачной синхронизации: ${state.persistence.lastRemoteError}`
             : '';
-        persistEl.textContent = `Текущее хранилище: ${label}${syncNote}`;
+        persistEl.textContent = `Текущее хранилище: ${label}${remoteConfigured}${syncNote}`;
     }
 
     // Overview Discord
