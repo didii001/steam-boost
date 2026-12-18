@@ -1,31 +1,15 @@
+const path = require('path');
 const express = require('express');
 const SteamUser = require('steam-user');
 const SteamTotp = require('steam-totp');
 const readline = require('readline');
 
-// --- 1. CONFIGURATION & APP IDS ---
-const STEAM_ACCOUNT_NAME = process.env.STEAM_ACCOUNT_NAME;
-const STEAM_PASSWORD = process.env.STEAM_PASSWORD;
-const STEAM_SHARED_SECRET = process.env.STEAM_SHARED_SECRET;
-const STEAM_REFRESH_TOKEN = process.env.STEAM_REFRESH_TOKEN;
-const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
+const auth = require('./lib/auth');
+const spotifyLib = require('./lib/spotify');
+const { DISCORD_GAME_PRESETS, KNOWN_STEAM_GAMES } = require('./lib/presets');
+const { hashValue, loadRuntimeConfig, saveRuntimeConfig } = require('./lib/store');
 
-// Parse App IDs (Wuthering Waves, ZZZ, Endfield, NTE, Punishing: Gray Raven, CS2)
-const rawAppIds = process.env.STEAM_APP_IDS || '3513350,4162040,4732690,4508340,4125930,730';
-const appIds = rawAppIds
-    .split(',')
-    .map(id => parseInt(id.trim(), 10))
-    .filter(id => !isNaN(id) && id > 0);
-
-if (appIds.length === 0) {
-    appIds.push(3513350, 4162040, 4732690, 4508340, 4125930, 730);
-}
-
-// --- 2. EXPRESS HTTP SERVER (Keep-Alive, Monitoring & Controls) ---
-const app = express();
-const PORT = process.env.PORT || 3000;
-
-// In-memory rolling log buffer for easy diagnostics via /logs
+// --- 1. LOGGING BUFFER (never stores raw secrets) ---
 const recentLogs = [];
 const originalLog = console.log;
 const originalWarn = console.warn;
@@ -33,284 +17,235 @@ const originalError = console.error;
 
 function pushLog(level, args) {
     const time = new Date().toISOString().substring(11, 19);
-    const msg = args.map(a => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ');
+    const msg = args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ');
     recentLogs.push(`[${time}] [${level}] ${msg}`);
-    if (recentLogs.length > 200) recentLogs.shift();
+    if (recentLogs.length > 250) recentLogs.shift();
 }
 
 console.log = (...args) => { originalLog(...args); pushLog('INFO', args); };
 console.warn = (...args) => { originalWarn(...args); pushLog('WARN', args); };
 console.error = (...args) => { originalError(...args); pushLog('ERROR', args); };
 
-let steamGuardCallback = null;
-let currentRefreshToken = STEAM_REFRESH_TOKEN || null;
-let lastSteamError = null;
-let lastLoginUsedRefreshToken = false;
+// --- 2. ENVIRONMENT & RUNTIME STATE ---
+const STEAM_ACCOUNT_NAME = process.env.STEAM_ACCOUNT_NAME;
+const STEAM_PASSWORD = process.env.STEAM_PASSWORD;
+const STEAM_SHARED_SECRET = process.env.STEAM_SHARED_SECRET;
+const STEAM_REFRESH_TOKEN = process.env.STEAM_REFRESH_TOKEN;
+const ENV_DISCORD_TOKEN = (process.env.DISCORD_TOKEN || '').trim();
+const ENV_DISCORD_OFFSET_HOURS = parseFloat(process.env.DISCORD_OFFSET_HOURS || '0') || 0;
+const ENV_SPOTIFY_PLAYLIST_ID = (process.env.SPOTIFY_PLAYLIST_ID || '7wK2eFGEgXF3VWv4I0QXZX').trim();
 
-// Healthcheck endpoint for Render and pingers
-app.get('/', (req, res) => {
-    res.status(200).send('OK / Bot is alive (24/7 Steam Booster & Discord Presence)');
-});
+function parseAppIdList(raw) {
+    const list = String(raw || '')
+        .split(',')
+        .map((id) => parseInt(id.trim(), 10))
+        .filter((id) => Number.isInteger(id) && id > 0);
+    return [...new Set(list)].slice(0, 32);
+}
 
-// Logs endpoint for easy debugging via browser
-app.get('/logs', (req, res) => {
-    res.type('text/plain').send(recentLogs.join('\n'));
-});
+const defaultAppIds = parseAppIdList(process.env.STEAM_APP_IDS || '3513350,4162040,4732690,4508340,4125930,730');
+if (defaultAppIds.length === 0) {
+    defaultAppIds.push(3513350, 4162040, 4732690, 4508340, 4125930, 730);
+}
 
-// Relogin endpoint to force clean login with credentials
-app.get('/relogin', (req, res) => {
-    console.log('[HTTP:Relogin] Manual relogin requested. Clearing refresh token and retrying...');
-    currentRefreshToken = null;
-    lastSteamError = null;
-    login();
-    res.send('Cleared refresh token. Attempting login with username and password. Check /status and /logs.');
-});
+let fallbackTracks = [];
+try {
+    fallbackTracks = require('./tracks.json');
+} catch {
+    fallbackTracks = [];
+}
 
-// Change Discord game timer endpoint (e.g. /set-time?hours=25 or /set-time?hours=12&minutes=30)
-app.get('/set-time', (req, res) => {
-    const hours = parseFloat(req.query.hours || '0') || 0;
-    const minutes = parseFloat(req.query.minutes || '0') || 0;
-    const totalMs = (hours * 3600 + minutes * 60) * 1000;
-    discordStartTime = Date.now() - totalMs;
-    sendCleanActivity();
-    console.log(`[Discord:Time] Updated game timer offset to ${hours}h ${minutes}m.`);
-    res.json({
-        ok: true,
-        message: `Discord game timer set to ${hours}h ${minutes}m elapsed`,
-        discordStartTime
-    });
-});
+const savedConfig = loadRuntimeConfig();
+const envTokenHash = hashValue(ENV_DISCORD_TOKEN);
+const useSavedTokenOverride =
+    savedConfig?.discord?.tokenOverride &&
+    savedConfig?.discord?.envTokenHash === envTokenHash;
 
-// Change Spotify playlist endpoint (e.g. /set-playlist?id=7wK2eFGEgXF3VWv4I0QXZX or full URL)
-app.get('/set-playlist', async (req, res) => {
-    let input = (req.query.id || req.query.url || '').trim();
-    if (!input) {
-        return res.status(400).json({ ok: false, error: 'Provide ?id=PLAYLIST_ID or ?url=SPOTIFY_URL' });
-    }
-    const match = input.match(/playlist\/([a-zA-Z0-9]+)/);
-    const playlistId = match ? match[1] : input;
-    const count = await loadSpotifyPlaylist(playlistId);
-    if (count > 0) {
-        return res.json({ ok: true, playlistId, tracksLoaded: count });
-    }
-    return res.status(500).json({ ok: false, playlistId, error: 'Failed to load playlist tracks. Check /logs.' });
-});
-
-// JSON Status endpoint for easy monitoring in browser
-app.get('/status', (req, res) => {
-    const isLoggedOn = Boolean(client && client.steamID);
-    res.json({
-        ok: true,
-        steam: {
-            loggedIn: isLoggedOn,
-            steamID: isLoggedOn ? client.steamID.getSteamID64() : null,
-            personaState: isLoggedOn ? client.personaState : null,
-            boostingApps: client._playingAppIds || [],
-            playingBlocked: Boolean(client._playingBlocked),
-            hasRefreshToken: Boolean(currentRefreshToken),
-            lastError: lastSteamError
+const runtime = {
+    discord: {
+        enabled: savedConfig?.discord?.enabled ?? true,
+        gameEnabled: savedConfig?.discord?.gameEnabled ?? true,
+        spotifyEnabled: savedConfig?.discord?.spotifyEnabled ?? true,
+        status: ['online', 'idle', 'dnd', 'invisible'].includes(savedConfig?.discord?.status)
+            ? savedConfig.discord.status
+            : 'online',
+        game: {
+            name: savedConfig?.discord?.game?.name || 'Wuthering Waves',
+            application_id: savedConfig?.discord?.game?.application_id ?? '1247227126416146462',
+            details: savedConfig?.discord?.game?.details || '',
+            state: savedConfig?.discord?.game?.state || ''
         },
-        discord: {
-            connected: discordConnected,
-            user: discordUser,
-            currentGame: "Wuthering Waves",
-            spotify: getCurrentSpotifyTrack()
+        startTime: typeof savedConfig?.discord?.startTime === 'number'
+            ? savedConfig.discord.startTime
+            : Date.now() - Math.round(ENV_DISCORD_OFFSET_HOURS * 3600 * 1000),
+        tokenOverride: useSavedTokenOverride ? savedConfig.discord.tokenOverride : '',
+        envTokenHash
+    },
+    spotify: {
+        playlistId: savedConfig?.spotify?.playlistId || ENV_SPOTIFY_PLAYLIST_ID,
+        playlistName: savedConfig?.spotify?.playlistName || 'Мой плейлист',
+        mode: ['sequence', 'shuffle', 'repeat_one'].includes(savedConfig?.spotify?.mode)
+            ? savedConfig.spotify.mode
+            : 'sequence',
+        customQueue: Boolean(savedConfig?.spotify?.customQueue),
+        tracks: Array.isArray(savedConfig?.spotify?.tracks) && savedConfig.spotify.tracks.length > 0
+            ? savedConfig.spotify.tracks
+            : fallbackTracks.map((t) => ({ ...t })),
+        currentIndex: typeof savedConfig?.spotify?.currentIndex === 'number' ? savedConfig.spotify.currentIndex : 0
+    },
+    steam: {
+        enabled: savedConfig?.steam?.enabled ?? true,
+        persona: ['online', 'busy', 'away', 'invisible'].includes(savedConfig?.steam?.persona)
+            ? savedConfig.steam.persona
+            : 'online',
+        appIds: Array.isArray(savedConfig?.steam?.appIds) && savedConfig.steam.appIds.length > 0
+            ? savedConfig.steam.appIds.slice(0, 32)
+            : defaultAppIds,
+        appNames: { ...KNOWN_STEAM_GAMES, ...(savedConfig?.steam?.appNames || {}) }
+    }
+};
+
+function persistConfig() {
+    saveRuntimeConfig({
+        discord: runtime.discord,
+        spotify: {
+            playlistId: runtime.spotify.playlistId,
+            playlistName: runtime.spotify.playlistName,
+            mode: runtime.spotify.mode,
+            customQueue: runtime.spotify.customQueue,
+            tracks: runtime.spotify.tracks,
+            currentIndex: runtime.spotify.currentIndex
         },
-        uptimeSeconds: Math.floor(process.uptime()),
-        awaitingSteamGuard: Boolean(steamGuardCallback)
+        steam: runtime.steam
     });
-});
+}
 
-// Restart boost games endpoint
-app.get('/play', (req, res) => {
-    if (!client.steamID) {
-        return res.status(400).send('Client is not logged in to Steam yet. Check /status or logs.');
-    }
-    if (client._playingBlocked) {
-        return res.status(400).send('Cannot boost right now: account is currently playing a game on PC.');
-    }
-    client.setPersona(SteamUser.EPersonaState.Online);
-    client.gamesPlayed(appIds, false);
-    console.log(`[Steam:Manual] Triggered gamesPlayed via /play for [${appIds.join(', ')}]`);
-    return res.send(`Boost triggered for App IDs: [${appIds.join(', ')}]`);
-});
+function maskSecret(val) {
+    if (!val) return '';
+    const s = String(val).trim();
+    if (s.length <= 12) return '***';
+    return `${s.slice(0, 6)}...${s.slice(-4)}`;
+}
 
-// Helper endpoint to submit Steam Guard code via browser
-app.get('/guard', (req, res) => {
-    const code = req.query.code;
-    if (!code) {
-        return res.status(400).send('Please provide Steam Guard code in the URL, e.g. /guard?code=12345');
-    }
-
-    const cleanCode = code.trim().toUpperCase();
-    console.log(`[SteamGuard:HTTP] Received code submission from browser: "${cleanCode}"`);
-
-    if (!steamGuardCallback) {
-        console.warn('[SteamGuard:HTTP] Received code, but no Steam Guard prompt is currently awaiting input.');
-        return res.status(400).send(
-            `No Steam Guard prompt is currently awaiting a code. The bot may already be logged in (check /status) or reconnecting.`
-        );
-    }
-
-    const cb = steamGuardCallback;
-    steamGuardCallback = null;
-    cb(cleanCode);
-    return res.status(200).send(
-        `Steam Guard code "${cleanCode}" received and submitted to Steam! Check /status in a few seconds.`
-    );
-});
-
-app.listen(PORT, () => {
-    console.log(`[HTTP] Express server listening on port ${PORT}`);
-});
-
-// --- 3. 24/7 KEEP-ALIVE ENGINE (Self-Pinger to prevent Render Free sleeping) ---
-const RENDER_EXTERNAL_URL = process.env.RENDER_EXTERNAL_URL || 'https://steam-hourboost.onrender.com';
-const KEEP_ALIVE_INTERVAL = 8 * 60 * 1000; // Every 8 minutes
-
-setInterval(async () => {
-    try {
-        const response = await fetch(RENDER_EXTERNAL_URL);
-        console.log(`[KeepAlive:24/7] Pinging ${RENDER_EXTERNAL_URL} -> HTTP ${response.status}`);
-    } catch (err) {
-        console.warn(`[KeepAlive:24/7] Warning: ${err.message}`);
-    }
-}, KEEP_ALIVE_INTERVAL);
-
-setTimeout(async () => {
-    try {
-        await fetch(RENDER_EXTERNAL_URL);
-        console.log(`[KeepAlive:24/7] Initial keep-alive ping confirmed.`);
-    } catch (e) {}
-}, 30000);
-
-// --- 4. DISCORD CLOUD RICH PRESENCE ENGINE (24/7 Game Status & Spotify Autoplayer) ---
+// --- 3. DISCORD & SPOTIFY CLOUD ENGINE ---
 let discordWs = null;
 let discordUser = null;
-let discordUserId = '1214969057153912942';
+let discordUserId = '939921598801125426';
 let discordConnected = false;
+let discordAuthFailed = false;
+let lastDiscordError = null;
 let heartbeatTimer = null;
 let keepAliveTimer = null;
+let discordReconnectTimer = null;
 let spotifyTrackTimer = null;
 let lastSeq = null;
-const defaultOffsetHours = parseFloat(process.env.DISCORD_OFFSET_HOURS || '0') || 0;
-let discordStartTime = Date.now() - (defaultOffsetHours * 3600 * 1000);
-const SPOTIFY_PLAYLIST_ID = process.env.SPOTIFY_PLAYLIST_ID || '7wK2eFGEgXF3VWv4I0QXZX';
 
-// Load initial Spotify playlist tracks from tracks.json fallback, then fetch latest playlist
-let playlistTracks = [];
-let totalPlaylistDuration = 0;
+// Track playback timestamps for smooth live progress bar and instant skip/jump
+let trackStartMs = Date.now();
+let trackEndMs = trackStartMs + ((runtime.spotify.tracks[0]?.duration) || 180000);
 
-function recalcPlaylistDuration() {
-    totalPlaylistDuration = playlistTracks.reduce((acc, t) => acc + (t.duration || 180000), 0);
+function getActiveDiscordToken() {
+    return (runtime.discord.tokenOverride || ENV_DISCORD_TOKEN || '').trim();
 }
 
-try {
-    playlistTracks = require('./tracks.json');
-    recalcPlaylistDuration();
-    console.log(`[Spotify:Cloud] Loaded ${playlistTracks.length} fallback tracks from tracks.json.`);
-} catch (e) {
-    console.warn(`[Spotify:Cloud] Could not load tracks.json: ${e.message}`);
-}
-
-async function loadSpotifyPlaylist(playlistId) {
-    try {
-        console.log(`[Spotify:Cloud] Fetching playlist ${playlistId}...`);
-        const res = await fetch(`https://open.spotify.com/embed/playlist/${playlistId}`, {
-            signal: AbortSignal.timeout(15000)
-        });
-        if (!res.ok) {
-            console.warn(`[Spotify:Cloud] Failed to fetch embed: HTTP ${res.status}`);
-            return 0;
-        }
-        const html = await res.text();
-        const startTag = '<script id="__NEXT_DATA__" type="application/json">';
-        const idx = html.indexOf(startTag);
-        if (idx === -1) {
-            console.warn('[Spotify:Cloud] Could not find __NEXT_DATA__ in playlist embed.');
-            return 0;
-        }
-        const endIdx = html.indexOf('</script>', idx);
-        const data = JSON.parse(html.substring(idx + startTag.length, endIdx));
-        const trackList = data?.props?.pageProps?.state?.data?.entity?.trackList;
-        if (!trackList || !trackList.length) {
-            console.warn('[Spotify:Cloud] Playlist embed returned no tracks (status:', data?.props?.pageProps?.status, ').');
-            return 0;
-        }
-
-        const parsed = trackList.map(t => ({
-            title: t.title,
-            artist: t.subtitle || t.artist || '',
-            trackId: (t.uri && t.uri.includes(':')) ? t.uri.split(':').pop() : (t.id || ''),
-            duration: t.duration || 180000
-        }));
-
-        // Fetch cover art imageIds via Spotify oEmbed in batches
-        const batchSize = 10;
-        for (let i = 0; i < parsed.length; i += batchSize) {
-            const batch = parsed.slice(i, i + batchSize);
-            await Promise.all(batch.map(async (t) => {
-                if (!t.trackId) return;
-                try {
-                    const oRes = await fetch(`https://open.spotify.com/oembed?url=https://open.spotify.com/track/${t.trackId}`, {
-                        signal: AbortSignal.timeout(8000)
-                    });
-                    if (oRes.ok) {
-                        const oData = await oRes.json();
-                        if (oData.thumbnail_url) {
-                            const parts = oData.thumbnail_url.split('/');
-                            t.imageId = parts[parts.length - 1];
-                        }
-                    }
-                } catch (e) {}
-            }));
-        }
-
-        playlistTracks = parsed;
-        recalcPlaylistDuration();
-        console.log(`[Spotify:Cloud] Loaded ${playlistTracks.length} tracks from playlist ${playlistId}!`);
-        sendCleanActivity();
-        scheduleNextTrack();
-        return playlistTracks.length;
-    } catch (err) {
-        console.warn(`[Spotify:Cloud] Error loading playlist ${playlistId}: ${err.message}`);
-        return 0;
+function clampTrackIndex() {
+    if (!runtime.spotify.tracks.length) {
+        runtime.spotify.currentIndex = 0;
+        return;
+    }
+    if (runtime.spotify.currentIndex < 0 || runtime.spotify.currentIndex >= runtime.spotify.tracks.length) {
+        runtime.spotify.currentIndex = 0;
     }
 }
 
-loadSpotifyPlaylist(SPOTIFY_PLAYLIST_ID);
+function syncInitialTrackTiming() {
+    clampTrackIndex();
+    const t = runtime.spotify.tracks[runtime.spotify.currentIndex];
+    const dur = (t && Number(t.duration) > 1000) ? Number(t.duration) : 180000;
+    trackStartMs = Date.now();
+    trackEndMs = trackStartMs + dur;
+}
+
+syncInitialTrackTiming();
+
+function advanceTrack(step = 1, explicitIndex = null, skipPersist = false) {
+    const len = runtime.spotify.tracks.length;
+    if (len === 0) return null;
+
+    if (explicitIndex !== null && explicitIndex >= 0 && explicitIndex < len) {
+        runtime.spotify.currentIndex = explicitIndex;
+    } else if (runtime.spotify.mode === 'shuffle' && step > 0 && len > 1) {
+        let nextIdx = runtime.spotify.currentIndex;
+        while (nextIdx === runtime.spotify.currentIndex) {
+            nextIdx = Math.floor(Math.random() * len);
+        }
+        runtime.spotify.currentIndex = nextIdx;
+    } else if (runtime.spotify.mode === 'repeat_one' && explicitIndex === null && step === 0) {
+        // Keep currentIndex
+    } else {
+        runtime.spotify.currentIndex = ((runtime.spotify.currentIndex + step) % len + len) % len;
+    }
+
+    const track = runtime.spotify.tracks[runtime.spotify.currentIndex];
+    const dur = (track && Number(track.duration) > 1000) ? Number(track.duration) : 180000;
+    trackStartMs = Date.now();
+    trackEndMs = trackStartMs + dur;
+    if (!skipPersist) persistConfig();
+    return {
+        index: runtime.spotify.currentIndex,
+        total: len,
+        title: track.title,
+        artist: track.artist,
+        trackId: track.trackId,
+        imageId: track.imageId || '',
+        duration: dur,
+        start: trackStartMs,
+        end: trackEndMs,
+        remaining: dur
+    };
+}
 
 function getCurrentSpotifyTrack(now = Date.now()) {
-    if (!playlistTracks || playlistTracks.length === 0) return null;
-    let offset = now % totalPlaylistDuration;
-    for (let i = 0; i < playlistTracks.length; i++) {
-        const t = playlistTracks[i];
-        const dur = t.duration || 180000;
-        if (offset < dur) {
-            return {
-                index: i,
-                title: t.title,
-                artist: t.artist,
-                trackId: t.trackId,
-                imageId: t.imageId,
-                start: now - offset,
-                end: now - offset + dur,
-                remaining: dur - offset
-            };
-        }
-        offset -= dur;
+    if (!runtime.spotify.tracks.length) return null;
+    clampTrackIndex();
+
+    // Auto-advance if current track finished while timer was inactive
+    if (now >= trackEndMs) {
+        advanceTrack(runtime.spotify.mode === 'repeat_one' ? 0 : 1, null, true);
     }
-    return null;
+
+    const track = runtime.spotify.tracks[runtime.spotify.currentIndex];
+    if (!track) return null;
+
+    return {
+        index: runtime.spotify.currentIndex,
+        total: runtime.spotify.tracks.length,
+        title: track.title,
+        artist: track.artist,
+        trackId: track.trackId,
+        imageId: track.imageId || '',
+        duration: track.duration || 180000,
+        start: trackStartMs,
+        end: trackEndMs,
+        remaining: Math.max(0, trackEndMs - now)
+    };
 }
 
 function scheduleNextTrack() {
-    if (spotifyTrackTimer) clearTimeout(spotifyTrackTimer);
+    if (spotifyTrackTimer) {
+        clearTimeout(spotifyTrackTimer);
+        spotifyTrackTimer = null;
+    }
     const current = getCurrentSpotifyTrack();
-    if (!current) return;
+    if (!current || !runtime.discord.enabled || !runtime.discord.spotifyEnabled) return;
 
-    // Schedule next broadcast right when the current track finishes (+ 500ms buffer)
-    const delay = Math.max(1000, current.remaining + 500);
+    const delay = Math.max(1000, current.remaining + 400);
     spotifyTrackTimer = setTimeout(() => {
+        if (runtime.spotify.mode === 'repeat_one') {
+            advanceTrack(0);
+        } else {
+            advanceTrack(1);
+        }
         sendCleanActivity();
         scheduleNextTrack();
     }, delay);
@@ -319,105 +254,137 @@ function scheduleNextTrack() {
 function sendCleanActivity() {
     if (!discordWs || discordWs.readyState !== WebSocket.OPEN) return;
 
-    const activities = [
-        {
-            name: 'Wuthering Waves',
-            type: 0,
-            application_id: '1247227126416146462',
-            timestamps: {
-                start: discordStartTime
+    const activities = [];
+
+    if (runtime.discord.enabled) {
+        if (runtime.discord.gameEnabled && runtime.discord.game.name) {
+            const gameAct = {
+                name: runtime.discord.game.name,
+                type: 0,
+                timestamps: {
+                    start: runtime.discord.startTime
+                }
+            };
+            if (runtime.discord.game.application_id) {
+                gameAct.application_id = String(runtime.discord.game.application_id).trim();
+            }
+            if (runtime.discord.game.details && runtime.discord.game.details.trim()) {
+                gameAct.details = runtime.discord.game.details.trim();
+            }
+            if (runtime.discord.game.state && runtime.discord.game.state.trim()) {
+                gameAct.state = runtime.discord.game.state.trim();
+            }
+            activities.push(gameAct);
+        }
+
+        if (runtime.discord.spotifyEnabled) {
+            const currentTrack = getCurrentSpotifyTrack();
+            if (currentTrack) {
+                const spotifyAct = {
+                    name: 'Spotify',
+                    type: 2,
+                    id: 'spotify:1',
+                    sync_id: currentTrack.trackId || 'spotify_track',
+                    details: currentTrack.title,
+                    state: currentTrack.artist,
+                    timestamps: {
+                        start: currentTrack.start,
+                        end: currentTrack.end
+                    },
+                    party: {
+                        id: `spotify:${discordUserId || '939921598801125426'}`
+                    },
+                    flags: 48
+                };
+                if (currentTrack.imageId) {
+                    spotifyAct.assets = {
+                        large_image: `spotify:${currentTrack.imageId}`,
+                        large_text: currentTrack.title
+                    };
+                }
+                activities.push(spotifyAct);
             }
         }
-    ];
-
-    const currentTrack = getCurrentSpotifyTrack();
-    if (currentTrack) {
-        const spotifyActivity = {
-            name: 'Spotify',
-            type: 2,
-            id: 'spotify:1',
-            sync_id: currentTrack.trackId,
-            details: currentTrack.title,
-            state: currentTrack.artist,
-            timestamps: {
-                start: currentTrack.start,
-                end: currentTrack.end
-            },
-            party: {
-                id: `spotify:${discordUserId || '1214969057153912942'}`
-            },
-            flags: 48
-        };
-
-        if (currentTrack.imageId) {
-            spotifyActivity.assets = {
-                large_image: `spotify:${currentTrack.imageId}`,
-                large_text: currentTrack.title
-            };
-        }
-
-        activities.push(spotifyActivity);
-        console.log(`[Spotify:Cloud] Playing track [${currentTrack.index + 1}/${playlistTracks.length}]: "${currentTrack.title}" by "${currentTrack.artist}" (${Math.floor(currentTrack.remaining / 1000)}s left)`);
     }
 
     const payload = {
         op: 3,
         d: {
             since: 0,
-            activities: activities,
-            status: 'online',
-            afk: false
+            activities,
+            status: runtime.discord.status || 'online',
+            afk: runtime.discord.status === 'idle'
         }
     };
+
     discordWs.send(JSON.stringify(payload));
-    console.log('[Discord:Cloud] OP 3 sent: Verified Wuthering Waves + Spotify.');
+}
+
+function stopDiscordConnection() {
+    if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+    if (keepAliveTimer) { clearInterval(keepAliveTimer); keepAliveTimer = null; }
+    if (discordReconnectTimer) { clearTimeout(discordReconnectTimer); discordReconnectTimer = null; }
+    if (spotifyTrackTimer) { clearTimeout(spotifyTrackTimer); spotifyTrackTimer = null; }
+
+    const prevWs = discordWs;
+    discordWs = null;
+    discordConnected = false;
+    if (prevWs) {
+        try { prevWs.close(1000, 'Restarting session'); } catch {}
+    }
 }
 
 function startDiscordPresence() {
-    if (!DISCORD_TOKEN) {
+    stopDiscordConnection();
+
+    const token = getActiveDiscordToken();
+    if (!token) {
+        lastDiscordError = 'DISCORD_TOKEN не задан.';
         console.log('[Discord] No DISCORD_TOKEN set. Skipping Discord presence.');
         return;
     }
 
+    discordAuthFailed = false;
+    lastDiscordError = null;
     console.log('[Discord] Connecting to Discord Gateway...');
 
-    if (heartbeatTimer) clearInterval(heartbeatTimer);
-    if (keepAliveTimer) clearInterval(keepAliveTimer);
-
+    let ws;
     try {
-        discordWs = new WebSocket('wss://gateway.discord.gg/?v=10&encoding=json');
+        ws = new WebSocket('wss://gateway.discord.gg/?v=10&encoding=json');
+        discordWs = ws;
     } catch (err) {
+        lastDiscordError = err.message;
         console.error('[Discord] Failed to create WebSocket:', err.message);
-        setTimeout(startDiscordPresence, 30000);
+        discordReconnectTimer = setTimeout(startDiscordPresence, 30000);
         return;
     }
 
-    discordWs.onopen = () => {
+    ws.onopen = () => {
+        if (discordWs !== ws) return;
         console.log('[Discord] Gateway WebSocket connection established.');
     };
 
-    discordWs.onmessage = (event) => {
+    ws.onmessage = (event) => {
+        if (discordWs !== ws) return;
         try {
             const data = JSON.parse(event.data);
             if (data.s) lastSeq = data.s;
 
-            // Op 10: Hello -> start heartbeat and Identify
             if (data.op === 10) {
                 const interval = data.d.heartbeat_interval;
                 console.log(`[Discord] Received Hello. Heartbeat interval: ${interval}ms`);
 
                 if (heartbeatTimer) clearInterval(heartbeatTimer);
                 heartbeatTimer = setInterval(() => {
-                    if (discordWs && discordWs.readyState === WebSocket.OPEN) {
-                        discordWs.send(JSON.stringify({ op: 1, d: lastSeq }));
+                    if (discordWs === ws && ws.readyState === WebSocket.OPEN) {
+                        ws.send(JSON.stringify({ op: 1, d: lastSeq }));
                     }
                 }, interval);
 
-                // Identify
-                const identify = {
+                ws.send(JSON.stringify({
                     op: 2,
                     d: {
-                        token: DISCORD_TOKEN.trim(),
+                        token,
                         capabilities: 16381,
                         properties: {
                             os: 'Windows',
@@ -425,96 +392,119 @@ function startDiscordPresence() {
                             device: 'desktop'
                         },
                         presence: {
-                            status: 'online',
+                            status: runtime.discord.status || 'online',
                             since: 0,
                             afk: false,
                             activities: []
                         }
                     }
-                };
-                discordWs.send(JSON.stringify(identify));
+                }));
             }
 
-            // Dispatch events
             if (data.t === 'READY') {
                 discordConnected = true;
+                discordAuthFailed = false;
+                lastDiscordError = null;
                 discordUserId = data.d.user.id;
                 discordUser = `${data.d.user.username}#${data.d.user.discriminator || '0'}`;
                 console.log(`[Discord] >>> AUTHENTICATED! User: ${discordUser} (ID: ${discordUserId})`);
 
-                // Clear previous session presence, then send Wuthering Waves + Spotify
-                discordWs.send(JSON.stringify({
-                    op: 3,
-                    d: {
-                        since: 0,
-                        activities: [],
-                        status: 'online',
-                        afk: false
-                    }
-                }));
-
                 setTimeout(() => {
+                    if (discordWs !== ws) return;
                     sendCleanActivity();
                     scheduleNextTrack();
-                }, 1000);
+                }, 800);
 
                 if (keepAliveTimer) clearInterval(keepAliveTimer);
                 keepAliveTimer = setInterval(() => {
-                    sendCleanActivity();
+                    if (discordWs === ws) sendCleanActivity();
                 }, 5 * 60 * 1000);
             }
 
-            // Op 9: Invalid session -> reconnect
-            if (data.op === 9) {
-                console.warn('[Discord] Session invalidated (Op 9). Reconnecting in 10s...');
-                if (discordWs) discordWs.close();
-            }
-
-            // Op 7: Reconnect request
-            if (data.op === 7) {
-                console.log('[Discord] Gateway requested reconnect (Op 7).');
-                if (discordWs) discordWs.close();
+            if (data.op === 9 || data.op === 7) {
+                console.warn(`[Discord] Gateway requested reconnect (Op ${data.op}).`);
+                ws.close();
             }
         } catch (e) {
             console.error('[Discord] Error parsing gateway message:', e.message);
         }
     };
 
-    discordWs.onerror = (err) => {
-        console.error('[Discord] Gateway error:', err.message || err);
+    ws.onerror = (err) => {
+        if (discordWs !== ws) return;
+        console.error('[Discord] Gateway error:', err.message || 'WebSocket error');
     };
 
-    discordWs.onclose = (event) => {
+    ws.onclose = (event) => {
+        if (discordWs !== ws) return;
         discordConnected = false;
-        if (heartbeatTimer) clearInterval(heartbeatTimer);
-        if (keepAliveTimer) clearInterval(keepAliveTimer);
-        if (spotifyTrackTimer) clearTimeout(spotifyTrackTimer);
+        if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+        if (keepAliveTimer) { clearInterval(keepAliveTimer); keepAliveTimer = null; }
+        if (spotifyTrackTimer) { clearTimeout(spotifyTrackTimer); spotifyTrackTimer = null; }
+
+        if (event.code === 4004) {
+            discordAuthFailed = true;
+            lastDiscordError = 'Ошибка 4004: Токен Discord отклонён (Authentication failed). Обновите токен в панели.';
+            console.error(`[Discord] ${lastDiscordError} Авто-переподключение остановлено до замены токена.`);
+            return;
+        }
+
+        lastDiscordError = `Отключено (код ${event.code}: ${event.reason || 'сетевой разрыв'})`;
         console.warn(`[Discord] Connection closed (code: ${event.code}, reason: ${event.reason || 'None'}). Reconnecting in 15s...`);
-        setTimeout(startDiscordPresence, 15000);
+        discordReconnectTimer = setTimeout(startDiscordPresence, 15000);
     };
 }
 
+// Initial startup playlist fetch (only overrides if user hasn't edited customQueue yet)
+(async () => {
+    if (!runtime.spotify.customQueue && runtime.spotify.playlistId) {
+        try {
+            const col = await spotifyLib.loadSpotifyCollection('playlist', runtime.spotify.playlistId);
+            if (!runtime.spotify.customQueue && col.tracks.length > 0) {
+                runtime.spotify.tracks = col.tracks;
+                runtime.spotify.playlistName = col.name || runtime.spotify.playlistName;
+                syncInitialTrackTiming();
+                console.log(`[Spotify:Cloud] Loaded ${col.tracks.length} tracks from playlist ${runtime.spotify.playlistId} ("${col.name}").`);
+                sendCleanActivity();
+                scheduleNextTrack();
+            }
+        } catch (err) {
+            console.warn(`[Spotify:Cloud] Using fallback tracks.json (${err.message}).`);
+        }
+    }
+})();
+
 startDiscordPresence();
 
-// --- 5. STEAM CLIENT INITIALIZATION ---
+// --- 4. STEAM CLIENT INITIALIZATION ---
 const client = new SteamUser();
+let steamGuardCallback = null;
+let currentRefreshToken = STEAM_REFRESH_TOKEN || null;
+let lastSteamError = null;
+let lastLoginUsedRefreshToken = false;
+let reconnectTimer = null;
+let resumeBoosterTimer = null;
 
-// Readline interface for local terminal or Render Shell input
+function getPersonaEnum(name) {
+    switch (name) {
+        case 'invisible': return SteamUser.EPersonaState.Invisible;
+        case 'away': return SteamUser.EPersonaState.Away;
+        case 'busy': return SteamUser.EPersonaState.Busy;
+        case 'online':
+        default:
+            return SteamUser.EPersonaState.Online;
+    }
+}
+
 let rl = null;
 if (process.stdin.isTTY || !process.env.RENDER) {
-    rl = readline.createInterface({
-        input: process.stdin,
-        output: process.stdout
-    });
+    rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 }
 
 function promptForCode(message, callback) {
     steamGuardCallback = callback;
-
     console.log(message);
-    console.log(`[SteamGuard] To enter the code:`);
-    console.log(`[SteamGuard] Option 1 (Web): Open https://steam-hourboost.onrender.com/guard?code=YOUR_CODE`);
-    console.log(`[SteamGuard] Option 2 (Terminal): Type code here and press Enter.`);
+    console.log('[SteamGuard] Enter code via Web Panel -> Steam tab.');
 
     if (rl) {
         rl.question('[SteamGuard] Code > ', (input) => {
@@ -522,7 +512,6 @@ function promptForCode(message, callback) {
                 const cb = steamGuardCallback;
                 steamGuardCallback = null;
                 const cleanInput = input.trim().toUpperCase();
-                console.log(`[SteamGuard:Terminal] Code entered via terminal: "${cleanInput}"`);
                 cb(cleanInput);
             }
         });
@@ -530,59 +519,57 @@ function promptForCode(message, callback) {
 }
 
 function startBooster() {
-    if (client._playingBlocked) {
-        console.warn('[Steam] Cannot start booster: account is currently playing a game on PC. Booster waiting for PC session to end.');
+    if (!client.steamID) return;
+    client.setPersona(getPersonaEnum(runtime.steam.persona));
+
+    if (!runtime.steam.enabled) {
+        console.log('[Steam] Booster is paused by user.');
+        client.gamesPlayed([]);
         return;
     }
-    console.log(`[Steam] Activating booster for games: [${appIds.join(', ')}]...`);
-    client.setPersona(SteamUser.EPersonaState.Online);
-    client.gamesPlayed(appIds, false);
+    if (client._playingBlocked) {
+        console.warn('[Steam] Account is currently playing on PC. Booster waiting for PC session to end.');
+        return;
+    }
+    if (!runtime.steam.appIds.length) {
+        client.gamesPlayed([]);
+        return;
+    }
+    console.log(`[Steam] Activating booster for games: [${runtime.steam.appIds.join(', ')}] (${runtime.steam.persona})...`);
+    client.gamesPlayed(runtime.steam.appIds, false);
 }
-
-let reconnectTimer = null;
 
 function scheduleReconnect(delayMs) {
     if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
-        if (!client.steamID) {
-            login();
-        }
+        if (!client.steamID) login();
     }, delayMs);
 }
 
 function login() {
-    if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-    }
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (client.steamID) {
-        console.log('[Steam] Already logged in, skipping duplicate login.');
+        console.log('[Steam] Already logged in.');
         return;
     }
     steamGuardCallback = null;
 
-    // Priority 1: Persistent Steam Refresh Token (No password or 2FA prompt needed!)
     if (currentRefreshToken) {
         console.log('[Steam] Logging in with persistent STEAM_REFRESH_TOKEN...');
         lastLoginUsedRefreshToken = true;
-        client.logOn({
-            refreshToken: currentRefreshToken.trim()
-        });
+        client.logOn({ refreshToken: currentRefreshToken.trim() });
         return;
     }
 
     lastLoginUsedRefreshToken = false;
-
-    // Priority 2: Account name and password
     if (!STEAM_ACCOUNT_NAME || !STEAM_PASSWORD) {
-        console.error('[Steam] ERROR: STEAM_ACCOUNT_NAME or STEAM_PASSWORD environment variables are missing!');
-        console.error('[Steam] Please set them in your Render dashboard under the Environment tab.');
+        lastSteamError = 'STEAM_ACCOUNT_NAME или STEAM_PASSWORD не заданы в Render Environment';
+        console.error(`[Steam] ${lastSteamError}`);
         return;
     }
 
     console.log(`[Steam] Attempting login for account "${STEAM_ACCOUNT_NAME}"...`);
-
     const logOnDetails = {
         accountName: STEAM_ACCOUNT_NAME,
         password: STEAM_PASSWORD
@@ -593,60 +580,50 @@ function login() {
             logOnDetails.twoFactorCode = SteamTotp.getAuthCode(STEAM_SHARED_SECRET.trim());
             console.log('[Steam] Generated 2FA code from STEAM_SHARED_SECRET.');
         } catch (err) {
-            console.error('[Steam] Failed to generate 2FA code with STEAM_SHARED_SECRET:', err.message);
+            console.error('[Steam] Failed to generate 2FA code:', err.message);
         }
     }
 
     client.logOn(logOnDetails);
 }
 
-// --- 6. STEAM EVENTS ---
-
-// Save refresh token when emitted for persistent logins across container restarts
+// Keep token strictly out of public logs; accessible via authenticated endpoint
 client.on('refreshToken', (token) => {
     currentRefreshToken = token;
-    console.log('================================================================');
-    console.log('[Steam] PERMANENT REFRESH TOKEN GENERATED!');
-    console.log(`[Steam] STEAM_REFRESH_TOKEN=${token}`);
-    console.log('================================================================');
+    console.log('[Steam] Fresh permanent STEAM_REFRESH_TOKEN received and stored in memory (view via Web Panel).');
 });
 
-// Logged on successfully
 client.on('loggedOn', async () => {
     lastSteamError = null;
     const steamId = client.steamID ? client.steamID.getSteamID64() : 'Unknown';
     console.log(`[Steam] Logged in successfully! SteamID: ${steamId}`);
 
-    // Request free licenses for free-to-play games
-    try {
-        console.log(`[Steam] Requesting/verifying free licenses for [${appIds.join(', ')}]...`);
-        const licenseRes = await client.requestFreeLicense(appIds);
-        if (licenseRes && licenseRes.grantedAppIds && licenseRes.grantedAppIds.length > 0) {
-            console.log(`[Steam] Free license granted for App IDs: [${licenseRes.grantedAppIds.join(', ')}]`);
-        } else {
-            console.log('[Steam] Free licenses confirmed / already owned.');
+    if (runtime.steam.appIds.length > 0) {
+        try {
+            const licenseRes = await client.requestFreeLicense(runtime.steam.appIds);
+            if (licenseRes?.grantedAppIds?.length) {
+                console.log(`[Steam] Free license granted for App IDs: [${licenseRes.grantedAppIds.join(', ')}]`);
+            }
+        } catch (err) {
+            console.log(`[Steam] License notice: ${err.message || 'Checked'}`);
         }
-    } catch (err) {
-        console.log(`[Steam] License check notice: ${err.message || 'Already in library'}`);
     }
 
-    // Set persona to Online and start boosting games
     startBooster();
 });
 
-// Steam Guard code required
 client.on('steamGuard', (domain, callback, lastCodeWrong) => {
     if (lastCodeWrong) {
-        console.error('[SteamGuard] Previous Steam Guard code was incorrect or expired. Please enter the latest code.');
+        lastSteamError = 'Предыдущий код Steam Guard неверный или истёк';
+        console.error('[SteamGuard] Previous Steam Guard code was incorrect or expired.');
     }
 
     if (STEAM_SHARED_SECRET) {
         try {
             const totpCode = SteamTotp.getAuthCode(STEAM_SHARED_SECRET.trim());
-            console.log(`[SteamGuard] Auto-generating 2FA code from STEAM_SHARED_SECRET: ${totpCode}`);
             return callback(totpCode);
         } catch (err) {
-            console.error('[SteamGuard] Failed to auto-generate code from STEAM_SHARED_SECRET:', err.message);
+            console.error('[SteamGuard] Failed auto-2FA:', err.message);
         }
     }
 
@@ -654,61 +631,50 @@ client.on('steamGuard', (domain, callback, lastCodeWrong) => {
     promptForCode(`[SteamGuard] Steam Guard code required for ${typeDesc}.`, callback);
 });
 
-// App launched confirmation from Steam
 client.on('appLaunched', (appid) => {
-    console.log(`[Steam] >>> Confirmed running game in Steam: AppID ${appid}`);
+    console.log(`[Steam] >>> Running game: ${runtime.steam.appNames[appid] || appid} (${appid})`);
 });
 
-// App quit notification
 client.on('appQuit', (appid) => {
-    console.log(`[Steam] <<< Stopped running game: AppID ${appid}`);
+    console.log(`[Steam] <<< Stopped game: ${runtime.steam.appNames[appid] || appid} (${appid})`);
 });
-
-// Playing session state: handles when user plays a game on their own PC
-let resumeBoosterTimer = null;
 
 client.on('playingState', (blocked, playingApp) => {
-    console.log(`[Steam] Playing state updated: blocked=${blocked}, currentPlayingApp=${playingApp}`);
-    if (resumeBoosterTimer) {
-        clearTimeout(resumeBoosterTimer);
-        resumeBoosterTimer = null;
-    }
+    console.log(`[Steam] Playing state: blocked=${blocked}, playingApp=${playingApp}`);
+    if (resumeBoosterTimer) { clearTimeout(resumeBoosterTimer); resumeBoosterTimer = null; }
 
     if (blocked) {
-        console.warn(`[Steam] Account is playing a game (${playingApp}) on PC. Immediately releasing games so you can play without interruptions!`);
+        console.warn(`[Steam] Account is playing (${playingApp}) on PC. Immediately pausing cloud booster.`);
         client.gamesPlayed([]);
-    } else {
-        console.log('[Steam] PC game session finished. Waiting 30 seconds before resuming booster...');
+    } else if (runtime.steam.enabled) {
+        console.log('[Steam] PC game session ended. Resuming booster in 30 seconds...');
         resumeBoosterTimer = setTimeout(() => {
-            if (!client._playingBlocked && client.steamID) {
-                console.log('[Steam] Resuming booster now.');
+            if (!client._playingBlocked && client.steamID && runtime.steam.enabled) {
                 startBooster();
             }
         }, 30000);
     }
 });
 
-// Periodic reaffirmation: re-assert gamesPlayed every 20 minutes to keep hours counting reliably
 setInterval(() => {
-    if (client.steamID && !client._playingBlocked) {
-        console.log(`[Steam:KeepAlive] Reaffirming in-game status for [${appIds.join(', ')}]...`);
-        client.gamesPlayed(appIds, false);
+    if (client.steamID && !client._playingBlocked && runtime.steam.enabled && runtime.steam.appIds.length > 0) {
+        console.log(`[Steam:KeepAlive] Reaffirming [${runtime.steam.appIds.join(', ')}]...`);
+        client.gamesPlayed(runtime.steam.appIds, false);
     }
 }, 20 * 60 * 1000);
 
-// Error handling - log error and avoid crashing process
 client.on('error', (err) => {
     lastSteamError = err.message || String(err);
     console.error('[Steam] Error:', lastSteamError, err.eresult ? `(eResult: ${err.eresult})` : '');
 
     if (err.eresult === SteamUser.EResult.LoggedInElsewhere || err.eresult === SteamUser.EResult.LogonSessionReplaced) {
-        console.warn('[Steam] Session replaced or logged in elsewhere. Keeping refresh token and retrying in 2 minutes...');
+        console.warn('[Steam] Logged in elsewhere. Keeping refresh token and retrying in 2m...');
         scheduleReconnect(2 * 60 * 1000);
         return;
     }
 
     if (err.eresult === SteamUser.EResult.RateLimitExceeded) {
-        console.warn('[Steam] Rate limit exceeded. Waiting 30 minutes before next attempt...');
+        console.warn('[Steam] Rate limit exceeded. Waiting 30m...');
         scheduleReconnect(30 * 60 * 1000);
         return;
     }
@@ -722,9 +688,8 @@ client.on('error', (err) => {
         SteamUser.EResult.TwoFactorCodeMismatch
     ]);
 
-    // Only clear refresh token if Steam explicitly rejected the token itself
     if (lastLoginUsedRefreshToken && tokenInvalidErrors.has(err.eresult)) {
-        console.warn('[Steam] Refresh token was rejected or expired. Clearing token and falling back to username & password login...');
+        console.warn('[Steam] Refresh token rejected. Falling back to password login...');
         currentRefreshToken = null;
         lastLoginUsedRefreshToken = false;
         scheduleReconnect(3000);
@@ -732,19 +697,683 @@ client.on('error', (err) => {
     }
 
     if (err.eresult === SteamUser.EResult.InvalidPassword) {
-        console.error('[Steam] FATAL: Invalid password! Check your STEAM_PASSWORD variable.');
         scheduleReconnect(5 * 60 * 1000);
     } else if (!client.steamID) {
-        console.log('[Steam] Login failed or disconnected. Reconnecting in 30 seconds...');
         scheduleReconnect(30000);
     }
 });
 
-// Disconnection handling - automatic reconnect
 client.on('disconnected', (eresult, msg) => {
-    console.warn(`[Steam] Disconnected (eResult: ${eresult}, message: ${msg || 'None'}). Reconnecting in 30 seconds...`);
+    console.warn(`[Steam] Disconnected (eResult: ${eresult}, ${msg || 'None'}). Reconnecting in 30s...`);
     scheduleReconnect(30000);
 });
 
-// Start Steam login
 login();
+
+// --- 5. EXPRESS SERVER & REST CONTROL API ---
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '1mb' }));
+app.use(express.static(path.join(__dirname, 'public'), { index: false }));
+
+function buildPublicStatus() {
+    const isLoggedOn = Boolean(client && client.steamID);
+    return {
+        ok: true,
+        steam: {
+            loggedIn: isLoggedOn,
+            enabled: runtime.steam.enabled,
+            steamID: isLoggedOn ? client.steamID.getSteamID64() : null,
+            personaState: isLoggedOn ? client.personaState : null,
+            boostingApps: client._playingAppIds || [],
+            playingBlocked: Boolean(client._playingBlocked),
+            hasRefreshToken: Boolean(currentRefreshToken),
+            lastError: lastSteamError
+        },
+        discord: {
+            connected: discordConnected,
+            authFailed: discordAuthFailed,
+            user: discordUser,
+            currentGame: runtime.discord.gameEnabled ? runtime.discord.game.name : null,
+            spotify: runtime.discord.spotifyEnabled ? getCurrentSpotifyTrack() : null,
+            lastError: lastDiscordError
+        },
+        uptimeSeconds: Math.floor(process.uptime()),
+        awaitingSteamGuard: Boolean(steamGuardCallback)
+    };
+}
+
+function buildAdminState() {
+    const isLoggedOn = Boolean(client && client.steamID);
+    const activeToken = getActiveDiscordToken();
+    return {
+        ok: true,
+        now: Date.now(),
+        uptimeSeconds: Math.floor(process.uptime()),
+        awaitingSteamGuard: Boolean(steamGuardCallback),
+        discord: {
+            connected: discordConnected,
+            authFailed: discordAuthFailed,
+            lastError: lastDiscordError,
+            user: discordUser,
+            userId: discordUserId,
+            enabled: runtime.discord.enabled,
+            gameEnabled: runtime.discord.gameEnabled,
+            spotifyEnabled: runtime.discord.spotifyEnabled,
+            status: runtime.discord.status,
+            game: runtime.discord.game,
+            startTime: runtime.discord.startTime,
+            tokenMasked: maskSecret(activeToken),
+            hasToken: Boolean(activeToken),
+            presets: DISCORD_GAME_PRESETS
+        },
+        spotify: {
+            playlistId: runtime.spotify.playlistId,
+            playlistName: runtime.spotify.playlistName,
+            mode: runtime.spotify.mode,
+            currentTrack: getCurrentSpotifyTrack(),
+            tracks: runtime.spotify.tracks
+        },
+        steam: {
+            accountName: STEAM_ACCOUNT_NAME || '',
+            loggedIn: isLoggedOn,
+            enabled: runtime.steam.enabled,
+            persona: runtime.steam.persona,
+            steamID: isLoggedOn ? client.steamID.getSteamID64() : null,
+            boostingApps: client._playingAppIds || [],
+            playingBlocked: Boolean(client._playingBlocked),
+            hasRefreshToken: Boolean(currentRefreshToken),
+            lastError: lastSteamError,
+            appIds: runtime.steam.appIds,
+            appNames: runtime.steam.appNames,
+            presets: Object.entries(KNOWN_STEAM_GAMES).map(([id, name]) => ({ id: Number(id), name }))
+        }
+    };
+}
+
+// Serve Web Dashboard at / (always returns HTTP 200 OK for Keep-Alive monitors)
+app.get('/', (req, res) => {
+    res.status(200).sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+app.get('/health', (req, res) => {
+    res.status(200).send('OK');
+});
+
+// Safe public status telemetry (no tokens/secrets)
+app.get('/status', (req, res) => {
+    res.json(buildPublicStatus());
+});
+
+// --- AUTH ROUTES ---
+app.get('/api/auth/me', (req, res) => {
+    res.json({
+        ok: true,
+        authenticated: auth.isAuthenticated(req),
+        passwordConfigured: Boolean(auth.getExpectedPassword())
+    });
+});
+
+app.post('/api/auth/login', (req, res) => {
+    if (!auth.getExpectedPassword()) {
+        return res.status(500).json({
+            ok: false,
+            error: 'На сервере не задан пароль (PANEL_PASSWORD или STEAM_PASSWORD).'
+        });
+    }
+    const { password } = req.body || {};
+    if (!auth.verifyPassword(password)) {
+        return res.status(401).json({ ok: false, error: 'Неверный пароль панели.' });
+    }
+    const token = auth.signSessionToken();
+    auth.setSessionCookie(req, res, token);
+    res.json({ ok: true });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+    auth.clearSessionCookie(res);
+    res.json({ ok: true });
+});
+
+// --- PROTECTED PANEL API ---
+app.get('/api/state', auth.requireAuth, (req, res) => {
+    res.json(buildAdminState());
+});
+
+app.get('/api/logs', auth.requireAuth, (req, res) => {
+    res.json({ ok: true, logs: recentLogs });
+});
+
+app.post('/api/logs/clear', auth.requireAuth, (req, res) => {
+    recentLogs.length = 0;
+    console.log('[System] Log buffer cleared via Web Panel.');
+    res.json({ ok: true, logs: recentLogs });
+});
+
+// --- DISCORD API ---
+app.post('/api/discord/timer', auth.requireAuth, (req, res) => {
+    const hours = Math.max(0, Number(req.body?.hours) || 0);
+    const minutes = Math.max(0, Number(req.body?.minutes) || 0);
+    const seconds = Math.max(0, Number(req.body?.seconds) || 0);
+    const totalMs = Math.round((hours * 3600 + minutes * 60 + seconds) * 1000);
+
+    runtime.discord.startTime = Date.now() - totalMs;
+    persistConfig();
+    sendCleanActivity();
+    console.log(`[Discord:Panel] Game timer set to ${hours}h ${minutes}m ${seconds}s.`);
+    res.json({ ok: true, startTime: runtime.discord.startTime, state: buildAdminState() });
+});
+
+app.post('/api/discord/settings', auth.requireAuth, (req, res) => {
+    const body = req.body || {};
+    if (typeof body.enabled === 'boolean') runtime.discord.enabled = body.enabled;
+    if (typeof body.gameEnabled === 'boolean') runtime.discord.gameEnabled = body.gameEnabled;
+    if (typeof body.spotifyEnabled === 'boolean') runtime.discord.spotifyEnabled = body.spotifyEnabled;
+    if (['online', 'idle', 'dnd', 'invisible'].includes(body.status)) {
+        runtime.discord.status = body.status;
+    }
+    if (body.game && typeof body.game === 'object') {
+        if (typeof body.game.name === 'string' && body.game.name.trim()) {
+            runtime.discord.game.name = body.game.name.trim().slice(0, 128);
+        }
+        if (body.game.application_id !== undefined) {
+            runtime.discord.game.application_id = String(body.game.application_id || '').trim();
+        }
+        if (body.game.details !== undefined) {
+            runtime.discord.game.details = String(body.game.details || '').trim().slice(0, 128);
+        }
+        if (body.game.state !== undefined) {
+            runtime.discord.game.state = String(body.game.state || '').trim().slice(0, 128);
+        }
+    }
+
+    persistConfig();
+    sendCleanActivity();
+    scheduleNextTrack();
+    console.log(`[Discord:Panel] Settings updated (game="${runtime.discord.game.name}", spotify=${runtime.discord.spotifyEnabled}, status=${runtime.discord.status}).`);
+    res.json({ ok: true, state: buildAdminState() });
+});
+
+app.post('/api/discord/token', auth.requireAuth, (req, res) => {
+    const token = String(req.body?.token || '').trim().replace(/^"|"$/g, '');
+    if (!token || token.length < 20) {
+        return res.status(400).json({ ok: false, error: 'Некорректный формат токена Discord.' });
+    }
+    runtime.discord.tokenOverride = token;
+    runtime.discord.envTokenHash = hashValue(ENV_DISCORD_TOKEN);
+    persistConfig();
+    console.log(`[Discord:Panel] Hot-swapped Discord token (${maskSecret(token)}). Reconnecting...`);
+    startDiscordPresence();
+    res.json({ ok: true, state: buildAdminState() });
+});
+
+app.post('/api/discord/reconnect', auth.requireAuth, (req, res) => {
+    console.log('[Discord:Panel] Manual reconnect requested.');
+    startDiscordPresence();
+    res.json({ ok: true, state: buildAdminState() });
+});
+
+let cachedDiscordApps = null;
+let cachedDiscordAppsAt = 0;
+
+app.get('/api/discord/search-games', auth.requireAuth, async (req, res) => {
+    const q = String(req.query.q || '').trim().toLowerCase();
+    if (!q || q.length < 2) {
+        return res.json({ ok: true, items: DISCORD_GAME_PRESETS });
+    }
+    try {
+        if (!cachedDiscordApps || Date.now() - cachedDiscordAppsAt > 3600 * 1000) {
+            const r = await fetch('https://discord.com/api/v10/applications/detectable', {
+                signal: AbortSignal.timeout(10000)
+            });
+            if (r.ok) {
+                cachedDiscordApps = await r.json();
+                cachedDiscordAppsAt = Date.now();
+            }
+        }
+        const list = Array.isArray(cachedDiscordApps) ? cachedDiscordApps : DISCORD_GAME_PRESETS;
+        const exact = [];
+        const partial = [];
+        for (const item of list) {
+            const name = String(item.name || '').toLowerCase();
+            if (!name.includes(q)) continue;
+            const entry = {
+                name: item.name,
+                application_id: item.id || item.application_id,
+                icon: item.icon || null
+            };
+            if (name === q || name.startsWith(q)) exact.push(entry);
+            else partial.push(entry);
+        }
+        res.json({ ok: true, items: [...exact, ...partial].slice(0, 20) });
+    } catch {
+        res.json({
+            ok: true,
+            items: DISCORD_GAME_PRESETS.filter((g) => g.name.toLowerCase().includes(q))
+        });
+    }
+});
+
+// --- SPOTIFY API ---
+app.post('/api/spotify/load', auth.requireAuth, async (req, res) => {
+    const input = String(req.body?.url || req.body?.id || '').trim();
+    const parsed = spotifyLib.parseSpotifyUrl(input);
+    if (!parsed) {
+        return res.status(400).json({
+            ok: false,
+            error: 'Вставьте корректную ссылку Spotify (плейлист, альбом или трек).'
+        });
+    }
+
+    try {
+        if (parsed.kind === 'track') {
+            const track = await spotifyLib.fetchSingleTrack(parsed.id);
+            runtime.spotify.tracks = [track];
+            runtime.spotify.playlistId = parsed.id;
+            runtime.spotify.playlistName = track.title;
+            runtime.spotify.customQueue = true;
+            advanceTrack(0, 0);
+        } else {
+            const collection = await spotifyLib.loadSpotifyCollection(parsed.kind, parsed.id);
+            runtime.spotify.tracks = collection.tracks;
+            runtime.spotify.playlistId = parsed.id;
+            runtime.spotify.playlistName = collection.name;
+            runtime.spotify.customQueue = true;
+            advanceTrack(0, 0);
+        }
+
+        sendCleanActivity();
+        scheduleNextTrack();
+        console.log(`[Spotify:Panel] Loaded ${runtime.spotify.tracks.length} tracks from ${parsed.kind} ${parsed.id}.`);
+        res.json({ ok: true, state: buildAdminState() });
+    } catch (err) {
+        console.warn(`[Spotify:Panel] Import failed: ${err.message}`);
+        res.status(500).json({ ok: false, error: err.message });
+    }
+});
+
+app.post('/api/spotify/control', auth.requireAuth, (req, res) => {
+    const { action, index, mode } = req.body || {};
+    if (action === 'next') {
+        advanceTrack(1);
+    } else if (action === 'prev') {
+        advanceTrack(-1);
+    } else if (action === 'play' && Number.isInteger(Number(index))) {
+        advanceTrack(0, Number(index));
+    } else if (action === 'mode' && ['sequence', 'shuffle', 'repeat_one'].includes(mode)) {
+        runtime.spotify.mode = mode;
+        persistConfig();
+    } else {
+        return res.status(400).json({ ok: false, error: 'Неизвестная команда управления Spotify.' });
+    }
+
+    sendCleanActivity();
+    scheduleNextTrack();
+    res.json({ ok: true, state: buildAdminState() });
+});
+
+app.post('/api/spotify/tracks/add', auth.requireAuth, async (req, res) => {
+    const body = req.body || {};
+    let newTrack = null;
+
+    try {
+        if (body.url && String(body.url).trim()) {
+            const parsed = spotifyLib.parseSpotifyUrl(body.url);
+            if (!parsed || parsed.kind !== 'track') {
+                return res.status(400).json({
+                    ok: false,
+                    error: 'Для добавления одной песни нужна ссылка формата open.spotify.com/track/...'
+                });
+            }
+            newTrack = await spotifyLib.fetchSingleTrack(parsed.id);
+        } else {
+            const title = String(body.title || '').trim();
+            const artist = String(body.artist || '').trim();
+            const durationSec = Math.max(10, Math.min(3600, Number(body.durationSec) || 180));
+            if (!title) {
+                return res.status(400).json({ ok: false, error: 'Укажите название трека.' });
+            }
+            newTrack = {
+                title: title.slice(0, 128),
+                artist: (artist || 'Artist').slice(0, 128),
+                trackId: String(body.trackId || '').trim(),
+                duration: durationSec * 1000,
+                imageId: String(body.imageId || '').trim()
+            };
+        }
+
+        runtime.spotify.tracks.push(newTrack);
+        runtime.spotify.customQueue = true;
+        if (runtime.spotify.tracks.length === 1 || body.playNow) {
+            advanceTrack(0, runtime.spotify.tracks.length - 1);
+            sendCleanActivity();
+            scheduleNextTrack();
+        } else {
+            persistConfig();
+        }
+
+        console.log(`[Spotify:Panel] Added track "${newTrack.title}" - "${newTrack.artist}".`);
+        res.json({ ok: true, track: newTrack, state: buildAdminState() });
+    } catch (err) {
+        res.status(500).json({ ok: false, error: err.message });
+    }
+});
+
+app.post('/api/spotify/tracks/remove', auth.requireAuth, (req, res) => {
+    const index = Number(req.body?.index);
+    if (!Number.isInteger(index) || index < 0 || index >= runtime.spotify.tracks.length) {
+        return res.status(400).json({ ok: false, error: 'Некорректный индекс трека.' });
+    }
+
+    const wasCurrent = index === runtime.spotify.currentIndex;
+    const [removed] = runtime.spotify.tracks.splice(index, 1);
+    runtime.spotify.customQueue = true;
+
+    if (runtime.spotify.tracks.length === 0) {
+        runtime.spotify.currentIndex = 0;
+        sendCleanActivity();
+        scheduleNextTrack();
+    } else if (wasCurrent) {
+        clampTrackIndex();
+        advanceTrack(0, runtime.spotify.currentIndex);
+        sendCleanActivity();
+        scheduleNextTrack();
+    } else if (index < runtime.spotify.currentIndex) {
+        runtime.spotify.currentIndex -= 1;
+        persistConfig();
+    } else {
+        persistConfig();
+    }
+
+    console.log(`[Spotify:Panel] Removed track "${removed?.title || index}".`);
+    res.json({ ok: true, state: buildAdminState() });
+});
+
+app.post('/api/spotify/tracks/move', auth.requireAuth, (req, res) => {
+    const from = Number(req.body?.from);
+    const to = Number(req.body?.to);
+    const len = runtime.spotify.tracks.length;
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || from >= len || to < 0 || to >= len) {
+        return res.status(400).json({ ok: false, error: 'Некорректные позиции перемещения.' });
+    }
+
+    const currentTrackObj = runtime.spotify.tracks[runtime.spotify.currentIndex];
+    const [moved] = runtime.spotify.tracks.splice(from, 1);
+    runtime.spotify.tracks.splice(to, 0, moved);
+    runtime.spotify.currentIndex = Math.max(0, runtime.spotify.tracks.indexOf(currentTrackObj));
+    runtime.spotify.customQueue = true;
+    persistConfig();
+    res.json({ ok: true, state: buildAdminState() });
+});
+
+// --- STEAM API ---
+async function resolveMissingSteamNames(ids) {
+    const missing = ids.filter((id) => !runtime.steam.appNames[id]);
+    for (const id of missing.slice(0, 8)) {
+        try {
+            const r = await fetch(`https://store.steampowered.com/api/appdetails?appids=${id}&filters=basic`, {
+                signal: AbortSignal.timeout(6000)
+            });
+            if (r.ok) {
+                const json = await r.json();
+                const name = json?.[String(id)]?.data?.name;
+                if (name) runtime.steam.appNames[id] = name;
+            }
+        } catch {}
+    }
+}
+
+app.get('/api/steam/search', auth.requireAuth, async (req, res) => {
+    const q = String(req.query.q || '').trim();
+    if (!q) {
+        const list = Object.entries(KNOWN_STEAM_GAMES).map(([id, name]) => ({ id: Number(id), name }));
+        return res.json({ ok: true, items: list });
+    }
+    try {
+        const r = await fetch(`https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(q)}&l=english&cc=US`, {
+            signal: AbortSignal.timeout(8000)
+        });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const data = await r.json();
+        const items = (data.items || []).slice(0, 12).map((item) => ({
+            id: item.id,
+            name: item.name,
+            tiny_image: item.tiny_image
+        }));
+        res.json({ ok: true, items });
+    } catch {
+        const ql = q.toLowerCase();
+        const local = Object.entries(runtime.steam.appNames)
+            .filter(([id, name]) => name.toLowerCase().includes(ql) || id.includes(ql))
+            .map(([id, name]) => ({ id: Number(id), name }));
+        res.json({ ok: true, items: local });
+    }
+});
+
+app.post('/api/steam/apps', auth.requireAuth, async (req, res) => {
+    const rawIds = Array.isArray(req.body?.appIds)
+        ? req.body.appIds
+        : String(req.body?.appIds || '').split(',');
+
+    const cleaned = [...new Set(
+        rawIds.map((x) => parseInt(String(x).trim(), 10)).filter((n) => Number.isInteger(n) && n > 0)
+    )].slice(0, 32);
+
+    if (req.body?.appNames && typeof req.body.appNames === 'object') {
+        for (const [k, v] of Object.entries(req.body.appNames)) {
+            if (typeof v === 'string' && v.trim()) {
+                runtime.steam.appNames[String(k)] = v.trim();
+            }
+        }
+    }
+
+    await resolveMissingSteamNames(cleaned);
+    runtime.steam.appIds = cleaned;
+    persistConfig();
+
+    if (client.steamID) {
+        if (cleaned.length > 0) {
+            try { await client.requestFreeLicense(cleaned); } catch {}
+        }
+        startBooster();
+    }
+
+    console.log(`[Steam:Panel] Updated boost games (${cleaned.length}/32): [${cleaned.join(', ')}]`);
+    res.json({ ok: true, state: buildAdminState() });
+});
+
+app.post('/api/steam/control', auth.requireAuth, (req, res) => {
+    const { action, persona } = req.body || {};
+
+    if (action === 'pause') {
+        runtime.steam.enabled = false;
+        persistConfig();
+        startBooster();
+    } else if (action === 'resume') {
+        runtime.steam.enabled = true;
+        persistConfig();
+        startBooster();
+    } else if (action === 'persona' && ['online', 'busy', 'away', 'invisible'].includes(persona)) {
+        runtime.steam.persona = persona;
+        persistConfig();
+        if (client.steamID) client.setPersona(getPersonaEnum(persona));
+    } else if (action === 'relogin') {
+        console.log('[Steam:Panel] Relogin requested.');
+        currentRefreshToken = null;
+        lastSteamError = null;
+        try { if (client.steamID) client.logOff(); } catch {}
+        setTimeout(() => login(), 800);
+    } else {
+        return res.status(400).json({ ok: false, error: 'Неизвестная команда Steam.' });
+    }
+
+    res.json({ ok: true, state: buildAdminState() });
+});
+
+app.post('/api/steam/guard', auth.requireAuth, (req, res) => {
+    const cleanCode = String(req.body?.code || '').trim().toUpperCase();
+    if (!cleanCode) {
+        return res.status(400).json({ ok: false, error: 'Введите код Steam Guard.' });
+    }
+    if (!steamGuardCallback) {
+        return res.status(400).json({
+            ok: false,
+            error: 'Бот сейчас не запрашивает код Steam Guard (возможно, уже выполнен вход).'
+        });
+    }
+
+    const cb = steamGuardCallback;
+    steamGuardCallback = null;
+    lastSteamError = null;
+    cb(cleanCode);
+    console.log('[SteamGuard:Panel] Code submitted to Steam.');
+    res.json({ ok: true, message: 'Код отправлен в Steam! Проверьте статус через пару секунд.' });
+});
+
+app.get('/api/steam/refresh-token', auth.requireAuth, (req, res) => {
+    res.json({ ok: true, refreshToken: currentRefreshToken || '' });
+});
+
+// --- BACKUP EXPORT / IMPORT ---
+app.get('/api/export', auth.requireAuth, (req, res) => {
+    const safeExport = {
+        exportedAt: new Date().toISOString(),
+        discord: {
+            enabled: runtime.discord.enabled,
+            gameEnabled: runtime.discord.gameEnabled,
+            spotifyEnabled: runtime.discord.spotifyEnabled,
+            status: runtime.discord.status,
+            game: runtime.discord.game,
+            startTime: runtime.discord.startTime
+        },
+        spotify: {
+            playlistId: runtime.spotify.playlistId,
+            playlistName: runtime.spotify.playlistName,
+            mode: runtime.spotify.mode,
+            tracks: runtime.spotify.tracks
+        },
+        steam: {
+            enabled: runtime.steam.enabled,
+            persona: runtime.steam.persona,
+            appIds: runtime.steam.appIds,
+            appNames: runtime.steam.appNames
+        }
+    };
+    res.json({ ok: true, config: safeExport });
+});
+
+app.post('/api/import', auth.requireAuth, (req, res) => {
+    const cfg = req.body?.config || req.body;
+    if (!cfg || typeof cfg !== 'object') {
+        return res.status(400).json({ ok: false, error: 'Некорректный JSON конфигурации.' });
+    }
+
+    if (cfg.discord) {
+        if (typeof cfg.discord.enabled === 'boolean') runtime.discord.enabled = cfg.discord.enabled;
+        if (typeof cfg.discord.gameEnabled === 'boolean') runtime.discord.gameEnabled = cfg.discord.gameEnabled;
+        if (typeof cfg.discord.spotifyEnabled === 'boolean') runtime.discord.spotifyEnabled = cfg.discord.spotifyEnabled;
+        if (['online', 'idle', 'dnd', 'invisible'].includes(cfg.discord.status)) runtime.discord.status = cfg.discord.status;
+        if (cfg.discord.game) runtime.discord.game = { ...runtime.discord.game, ...cfg.discord.game };
+        if (typeof cfg.discord.startTime === 'number') runtime.discord.startTime = cfg.discord.startTime;
+    }
+
+    if (cfg.spotify && Array.isArray(cfg.spotify.tracks)) {
+        runtime.spotify.playlistId = cfg.spotify.playlistId || runtime.spotify.playlistId;
+        runtime.spotify.playlistName = cfg.spotify.playlistName || runtime.spotify.playlistName;
+        if (['sequence', 'shuffle', 'repeat_one'].includes(cfg.spotify.mode)) runtime.spotify.mode = cfg.spotify.mode;
+        runtime.spotify.tracks = cfg.spotify.tracks;
+        runtime.spotify.customQueue = true;
+        advanceTrack(0, 0);
+    }
+
+    if (cfg.steam && Array.isArray(cfg.steam.appIds)) {
+        if (typeof cfg.steam.enabled === 'boolean') runtime.steam.enabled = cfg.steam.enabled;
+        if (['online', 'busy', 'away', 'invisible'].includes(cfg.steam.persona)) runtime.steam.persona = cfg.steam.persona;
+        runtime.steam.appIds = parseAppIdList(cfg.steam.appIds.join(','));
+        if (cfg.steam.appNames) runtime.steam.appNames = { ...runtime.steam.appNames, ...cfg.steam.appNames };
+        startBooster();
+    }
+
+    persistConfig();
+    sendCleanActivity();
+    scheduleNextTrack();
+    console.log('[System] Imported configuration JSON via Web Panel.');
+    res.json({ ok: true, state: buildAdminState() });
+});
+
+// --- PROTECTED LEGACY CONVENIENCE ENDPOINTS ---
+app.get('/logs', auth.requireAuth, (req, res) => {
+    res.type('text/plain').send(recentLogs.join('\n'));
+});
+
+app.get('/relogin', auth.requireAuth, (req, res) => {
+    currentRefreshToken = null;
+    lastSteamError = null;
+    login();
+    res.send('Cleared refresh token. Attempting login. Check /status and /logs.');
+});
+
+app.get('/set-time', auth.requireAuth, (req, res) => {
+    const hours = parseFloat(req.query.hours || '0') || 0;
+    const minutes = parseFloat(req.query.minutes || '0') || 0;
+    const seconds = parseFloat(req.query.seconds || '0') || 0;
+    const totalMs = Math.round((hours * 3600 + minutes * 60 + seconds) * 1000);
+    runtime.discord.startTime = Date.now() - totalMs;
+    persistConfig();
+    sendCleanActivity();
+    res.json({ ok: true, message: `Timer set to ${hours}h ${minutes}m ${seconds}s`, startTime: runtime.discord.startTime });
+});
+
+app.get('/set-playlist', auth.requireAuth, async (req, res) => {
+    const parsed = spotifyLib.parseSpotifyUrl(req.query.id || req.query.url || '');
+    if (!parsed) return res.status(400).json({ ok: false, error: 'Invalid playlist URL' });
+    try {
+        const col = await spotifyLib.loadSpotifyCollection(parsed.kind === 'album' ? 'album' : 'playlist', parsed.id);
+        runtime.spotify.tracks = col.tracks;
+        runtime.spotify.playlistId = parsed.id;
+        runtime.spotify.playlistName = col.name;
+        runtime.spotify.customQueue = true;
+        advanceTrack(0, 0);
+        sendCleanActivity();
+        scheduleNextTrack();
+        res.json({ ok: true, playlistId: parsed.id, tracksLoaded: col.tracks.length });
+    } catch (err) {
+        res.status(500).json({ ok: false, error: err.message });
+    }
+});
+
+app.get('/play', auth.requireAuth, (req, res) => {
+    if (!client.steamID) return res.status(400).send('Not logged in to Steam yet.');
+    if (client._playingBlocked) return res.status(400).send('Playing on PC.');
+    runtime.steam.enabled = true;
+    persistConfig();
+    startBooster();
+    return res.send(`Boost triggered for App IDs: [${runtime.steam.appIds.join(', ')}]`);
+});
+
+app.get('/guard', auth.requireAuth, (req, res) => {
+    const code = req.query.code;
+    if (!code) return res.status(400).send('Provide ?code=12345');
+    if (!steamGuardCallback) return res.status(400).send('No Steam Guard prompt is currently awaiting a code.');
+    const cb = steamGuardCallback;
+    steamGuardCallback = null;
+    cb(code.trim().toUpperCase());
+    return res.status(200).send(`Code received and submitted! Check /status in a few seconds.`);
+});
+
+app.listen(PORT, () => {
+    console.log(`[HTTP] Express server listening on port ${PORT}`);
+});
+
+// --- 6. SELF KEEP-ALIVE ---
+const RENDER_EXTERNAL_URL = process.env.RENDER_EXTERNAL_URL || 'https://steam-hourboost.onrender.com';
+setInterval(async () => {
+    try {
+        await fetch(`${RENDER_EXTERNAL_URL}/health`);
+    } catch {}
+}, 8 * 60 * 1000);
+setTimeout(async () => {
+    try { await fetch(`${RENDER_EXTERNAL_URL}/health`); } catch {}
+}, 30000);

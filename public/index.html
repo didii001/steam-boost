@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CloudDeck — Управление Steam, Discord и Spotify</title>
+    <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+    <!-- Live screen reader announcements / toast stack -->
+    <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+    <!-- Auth Screen -->
+    <main id="auth-screen" class="auth-screen" hidden>
+        <section class="auth-card" aria-labelledby="auth-title">
+            <div class="auth-brand">
+                <div class="brand-mark" aria-hidden="true">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 12h4M8 10v4M15 13h.01M18 11h.01"/></svg>
+                </div>
+                <div>
+                    <h1 id="auth-title">CloudDeck</h1>
+                    <p class="text-muted">Панель управления накруткой 24/7</p>
+                </div>
+            </div>
+
+            <form id="login-form" class="stack-md" novalidate>
+                <div class="field">
+                    <label for="login-password">Пароль панели</label>
+                    <div class="input-with-action">
+                        <input
+                            id="login-password"
+                            name="password"
+                            type="password"
+                            autocomplete="current-password"
+                            placeholder="Введите пароль"
+                            required
+                        />
+                        <button type="button" class="btn-icon toggle-secret" data-target="login-password" aria-label="Показать или скрыть пароль">
+                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                        </button>
+                    </div>
+                    <p class="field-hint">По умолчанию используется пароль от Steam-аккаунта или переменная PANEL_PASSWORD в Render.</p>
+                </div>
+                <p id="login-error" class="form-error" role="alert" hidden></p>
+                <button type="submit" id="login-submit" class="btn btn-primary btn-full">Войти в панель</button>
+            </form>
+        </section>
+    </main>
+
+    <!-- Authenticated App Shell -->
+    <div id="app-shell" class="app-shell" hidden>
+        <header class="topbar">
+            <div class="topbar-left">
+                <div class="brand-inline">
+                    <span class="brand-mark sm" aria-hidden="true">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 12h4M8 10v4M15 13h.01M18 11h.01"/></svg>
+                    </span>
+                    <span class="brand-title">CloudDeck</span>
+                </div>
+                <span class="uptime-chip" id="top-uptime" title="Время непрерывной работы сервера">Аптайм: 00:00:00</span>
+            </div>
+
+            <div class="topbar-status" aria-live="polite">
+                <span id="pill-discord" class="status-pill is-off">Discord: ...</span>
+                <span id="pill-spotify" class="status-pill is-off">Spotify: ...</span>
+                <span id="pill-steam" class="status-pill is-off">Steam: ...</span>
+            </div>
+
+            <button type="button" id="logout-btn" class="btn btn-ghost btn-sm" aria-label="Выйти из панели">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+                <span class="hide-xs">Выйти</span>
+            </button>
+        </header>
+
+        <div class="workspace">
+            <nav class="sidenav" aria-label="Разделы панели">
+                <button type="button" class="nav-item active" data-tab="overview">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>
+                    <span>Пульт</span>
+                </button>
+                <button type="button" class="nav-item" data-tab="discord">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                    <span>Discord</span>
+                </button>
+                <button type="button" class="nav-item" data-tab="spotify">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+                    <span>Spotify</span>
+                </button>
+                <button type="button" class="nav-item" data-tab="steam">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" y1="12" x2="10" y2="12"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="15" y1="13" x2="15.01" y2="13"/><line x1="18" y1="11" x2="18.01" y2="11"/><rect x="2" y="6" width="20" height="12" rx="2"/></svg>
+                    <span>Steam</span>
+                </button>
+                <button type="button" class="nav-item" data-tab="system">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                    <span>Логи и бэкап</span>
+                </button>
+            </nav>
+
+            <main class="main-content" id="main-content">
+                <!-- Urgent Alert Banners (Steam Guard / Discord 4004 Token Error) -->
+                <div id="alert-guard" class="alert-banner is-warning" hidden>
+                    <div class="alert-body">
+                        <strong>Требуется код Steam Guard</strong>
+                        <p>Введите 5-значный код из мобильного приложения Steam, чтобы запустить накрутку часов.</p>
+                    </div>
+                    <form id="banner-guard-form" class="alert-actions">
+                        <input id="banner-guard-input" type="text" maxlength="10" placeholder="Код (например QHYQ7)" aria-label="Код Steam Guard" />
+                        <button type="submit" class="btn btn-warning">Отправить код</button>
+                    </form>
+                </div>
+
+                <div id="alert-discord-auth" class="alert-banner is-danger" hidden>
+                    <div class="alert-body">
+                        <strong>Токен Discord отклонён (ошибка 4004)</strong>
+                        <p id="alert-discord-text">Discord сбросил текущую сессию. Вставьте новый токен на вкладке Discord.</p>
+                    </div>
+                    <button type="button" class="btn btn-danger" data-jump-tab="discord">Заменить токен</button>
+                </div>
+
+                <!-- TAB: OVERVIEW / QUICK DECK -->
+                <section id="tab-overview" class="tab-panel active">
+                    <div class="grid-deck">
+                        <!-- Discord Quick Card -->
+                        <article class="card">
+                            <div class="card-head">
+                                <div>
+                                    <h2>Discord Активность</h2>
+                                    <p class="text-muted" id="ov-discord-user">Не подключён</p>
+                                </div>
+                                <span class="badge badge-discord" id="ov-discord-badge">OFF</span>
+                            </div>
+
+                            <div class="timer-hero">
+                                <span class="timer-label">Текущий таймер игры</span>
+                                <div class="timer-digits" id="ov-live-timer">00:00:00</div>
+                                <div class="timer-sub" id="ov-game-name">Wuthering Waves</div>
+                            </div>
+
+                            <form id="quick-timer-form" class="stack-sm">
+                                <div class="hms-row">
+                                    <div class="field">
+                                        <label for="ov-h">Часы</label>
+                                        <input id="ov-h" type="number" min="0" max="99999" value="0" />
+                                    </div>
+                                    <div class="field">
+                                        <label for="ov-m">Мин</label>
+                                        <input id="ov-m" type="number" min="0" max="59" value="0" />
+                                    </div>
+                                    <div class="field">
+                                        <label for="ov-s">Сек</label>
+                                        <input id="ov-s" type="number" min="0" max="59" value="0" />
+                                    </div>
+                                </div>
+                                <div class="preset-row">
+                                    <button type="button" class="btn-chip quick-time-btn" data-h="0" data-m="0" data-s="0">Сброс</button>
+                                    <button type="button" class="btn-chip quick-time-btn" data-h="5" data-m="0" data-s="0">5ч</button>
+                                    <button type="button" class="btn-chip quick-time-btn" data-h="12" data-m="0" data-s="0">12ч</button>
+                                    <button type="button" class="btn-chip quick-time-btn" data-h="24" data-m="0" data-s="0">24ч</button>
+                                    <button type="button" class="btn-chip quick-time-btn" data-h="100" data-m="0" data-s="0">100ч</button>
+                                    <button type="submit" class="btn btn-primary btn-sm">Применить</button>
+                                </div>
+                            </form>
+
+                            <div class="toggle-grid">
+                                <label class="switch-row">
+                                    <span>Статус игры в профиле</span>
+                                    <input type="checkbox" id="ov-toggle-game" />
+                                </label>
+                                <label class="switch-row">
+                                    <span>Слушает Spotify 24/7</span>
+                                    <input type="checkbox" id="ov-toggle-spotify" />
+                                </label>
+                            </div>
+                        </article>
+
+                        <!-- Spotify Quick Card -->
+                        <article class="card">
+                            <div class="card-head">
+                                <div>
+                                    <h2>Spotify Автоплеер</h2>
+                                    <p class="text-muted" id="ov-sp-playlist">Плейлист</p>
+                                </div>
+                                <span class="badge badge-spotify" id="ov-sp-count">0 треков</span>
+                            </div>
+
+                            <div class="now-playing">
+                                <img id="ov-sp-cover" class="cover-img" alt="Обложка трека" width="64" height="64" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 24 24' fill='none' stroke='%238c9ab3' stroke-width='1.5'%3E%3Crect width='24' height='24' fill='%231a2233'/%3E%3Cpath d='M9 18V5l12-2v13'/%3E%3Ccircle cx='6' cy='18' r='3'/%3E%3Ccircle cx='18' cy='16' r='3'/%3E%3C/svg%3E" />
+                                <div class="now-meta">
+                                    <div class="now-title" id="ov-sp-title">Нет активного трека</div>
+                                    <div class="now-artist" id="ov-sp-artist">—</div>
+                                </div>
+                            </div>
+
+                            <div class="progress-wrap">
+                                <div class="progress-track"><div class="progress-fill" id="ov-sp-bar"></div></div>
+                                <div class="progress-times">
+                                    <span id="ov-sp-elapsed">00:00</span>
+                                    <span id="ov-sp-duration">00:00</span>
+                                </div>
+                            </div>
+
+                            <div class="player-controls">
+                                <button type="button" class="btn btn-secondary sp-cmd" data-action="prev" aria-label="Предыдущий трек">
+                                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></svg>
+                                    <span>Пред.</span>
+                                </button>
+                                <button type="button" class="btn btn-spotify sp-cmd" data-action="next" aria-label="Следующий трек">
+                                    <span>След. трек</span>
+                                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+                                </button>
+                                <button type="button" class="btn btn-ghost" data-jump-tab="spotify">Треки</button>
+                            </div>
+
+                            <form id="ov-sp-load-form" class="inline-form">
+                                <label class="sr-only" for="ov-sp-url">Ссылка на плейлист или альбом Spotify</label>
+                                <input id="ov-sp-url" type="url" placeholder="Ссылка на плейлист или альбом Spotify..." />
+                                <button type="submit" class="btn btn-primary">Загрузить</button>
+                            </form>
+                        </article>
+
+                        <!-- Steam Quick Card -->
+                        <article class="card">
+                            <div class="card-head">
+                                <div>
+                                    <h2>Steam Бустер</h2>
+                                    <p class="text-muted" id="ov-steam-acc">Аккаунт: —</p>
+                                </div>
+                                <span class="badge badge-steam" id="ov-steam-badge">...</span>
+                            </div>
+
+                            <div class="steam-summary">
+                                <div class="stat-box">
+                                    <span class="stat-label">Статус сессии</span>
+                                    <strong id="ov-steam-state">Загрузка...</strong>
+                                </div>
+                                <div class="stat-box">
+                                    <span class="stat-label">Крутятся игры</span>
+                                    <strong id="ov-steam-count">0 / 32</strong>
+                                </div>
+                            </div>
+
+                            <div id="ov-steam-list" class="chip-wrap"></div>
+
+                            <div class="btn-row">
+                                <button type="button" id="ov-steam-toggle" class="btn btn-secondary">Пауза</button>
+                                <button type="button" class="btn btn-primary" data-jump-tab="steam">Изменить игры Steam</button>
+                            </div>
+                        </article>
+                    </div>
+                </section>
+
+                <!-- TAB: DISCORD -->
+                <section id="tab-discord" class="tab-panel" hidden>
+                    <div class="grid-two">
+                        <article class="card">
+                            <div class="card-head">
+                                <h2>Таймер и статус игры в Discord</h2>
+                                <div class="timer-badge" id="dc-live-timer">00:00:00</div>
+                            </div>
+
+                            <form id="dc-timer-form" class="stack-md">
+                                <div class="hms-row">
+                                    <div class="field">
+                                        <label for="dc-h">Часы</label>
+                                        <input id="dc-h" type="number" min="0" max="99999" value="0" />
+                                    </div>
+                                    <div class="field">
+                                        <label for="dc-m">Минуты</label>
+                                        <input id="dc-m" type="number" min="0" max="59" value="0" />
+                                    </div>
+                                    <div class="field">
+                                        <label for="dc-s">Секунды</label>
+                                        <input id="dc-s" type="number" min="0" max="59" value="0" />
+                                    </div>
+                                </div>
+                                <div class="preset-row">
+                                    <button type="button" class="btn-chip dc-preset-btn" data-h="0" data-m="0" data-s="0">00:00:00</button>
+                                    <button type="button" class="btn-chip dc-preset-btn" data-h="5" data-m="0" data-s="0">5 часов</button>
+                                    <button type="button" class="btn-chip dc-preset-btn" data-h="24" data-m="0" data-s="0">24 часа</button>
+                                    <button type="button" class="btn-chip dc-preset-btn" data-h="48" data-m="30" data-s="0">48ч 30м</button>
+                                    <button type="submit" class="btn btn-primary">Обновить таймер</button>
+                                </div>
+                            </form>
+
+                            <hr class="divider" />
+
+                            <form id="dc-settings-form" class="stack-md">
+                                <div class="toggle-grid">
+                                    <label class="switch-row">
+                                        <span>Трансляция Discord включена</span>
+                                        <input type="checkbox" id="dc-enabled" />
+                                    </label>
+                                    <label class="switch-row">
+                                        <span>Показывать игру</span>
+                                        <input type="checkbox" id="dc-game-enabled" />
+                                    </label>
+                                    <label class="switch-row">
+                                        <span>Показывать Spotify</span>
+                                        <input type="checkbox" id="dc-spotify-enabled" />
+                                    </label>
+                                </div>
+
+                                <div class="field">
+                                    <label for="dc-status">Сетевой статус Discord</label>
+                                    <select id="dc-status">
+                                        <option value="online">В сети (Зелёный)</option>
+                                        <option value="idle">Не активен (Жёлтый месяц)</option>
+                                        <option value="dnd">Не беспокоить (Красный)</option>
+                                        <option value="invisible">Невидимка</option>
+                                    </select>
+                                </div>
+
+                                <div class="field">
+                                    <label for="dc-game-preset">Быстрый выбор официальной игры</label>
+                                    <select id="dc-game-preset"></select>
+                                </div>
+
+                                <div class="grid-inputs">
+                                    <div class="field">
+                                        <label for="dc-game-name">Название игры</label>
+                                        <input id="dc-game-name" type="text" placeholder="Wuthering Waves" required />
+                                    </div>
+                                    <div class="field">
+                                        <label for="dc-game-appid">Application ID (для иконки и марафона)</label>
+                                        <input id="dc-game-appid" type="text" placeholder="1247227126416146462" />
+                                    </div>
+                                </div>
+
+                                <div class="grid-inputs">
+                                    <div class="field">
+                                        <label for="dc-game-details">Подзаголовок (details — оставь пустым для чистого вида)</label>
+                                        <input id="dc-game-details" type="text" placeholder="Опционально" />
+                                    </div>
+                                    <div class="field">
+                                        <label for="dc-game-state">Нижняя строка (state — оставь пустым)</label>
+                                        <input id="dc-game-state" type="text" placeholder="Опционально" />
+                                    </div>
+                                </div>
+
+                                <button type="submit" class="btn btn-primary">Сохранить настройки Discord</button>
+                            </form>
+                        </article>
+
+                        <div class="stack-md">
+                            <article class="card">
+                                <h2>Поиск любой игры Discord (Application ID)</h2>
+                                <p class="text-muted">Ищет официальную иконку игры в базе Discord. Клик по результату заполнит поля слева.</p>
+                                <form id="dc-search-form" class="inline-form">
+                                    <label class="sr-only" for="dc-search-q">Поиск игры Discord</label>
+                                    <input id="dc-search-q" type="text" placeholder="Например: Genshin, Elden Ring, Dota..." />
+                                    <button type="submit" class="btn btn-secondary">Найти</button>
+                                </form>
+                                <div id="dc-search-results" class="search-list"></div>
+                            </article>
+
+                            <article class="card">
+                                <div class="card-head">
+                                    <h2>Аккаунт и токен Discord</h2>
+                                    <span id="dc-conn-pill" class="badge badge-discord">...</span>
+                                </div>
+                                <p class="text-muted">Пользователь: <strong id="dc-user-label">—</strong> | Текущий токен: <code id="dc-token-mask">—</code></p>
+                                <p id="dc-error-msg" class="form-error" hidden></p>
+
+                                <form id="dc-token-form" class="stack-sm">
+                                    <div class="field">
+                                        <label for="dc-new-token">Новый токен Discord (меняется на лету без сброса Steam)</label>
+                                        <div class="input-with-action">
+                                            <input id="dc-new-token" type="password" placeholder="Вставьте новый токен Discord..." />
+                                            <button type="button" class="btn-icon toggle-secret" data-target="dc-new-token" aria-label="Показать или скрыть токен">
+                                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                                            </button>
+                                        </div>
+                                    </div>
+                                    <div class="btn-row">
+                                        <button type="submit" class="btn btn-primary">Подключить новый токен</button>
+                                        <button type="button" id="dc-reconnect-btn" class="btn btn-secondary">Переподключить</button>
+                                    </div>
+                                </form>
+                            </article>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- TAB: SPOTIFY -->
+                <section id="tab-spotify" class="tab-panel" hidden>
+                    <div class="grid-two">
+                        <div class="stack-md">
+                            <article class="card">
+                                <div class="card-head">
+                                    <h2>Управление плеером</h2>
+                                    <span id="sp-mode-label" class="badge badge-spotify">По порядку</span>
+                                </div>
+
+                                <div class="now-playing">
+                                    <img id="sp-cover" class="cover-img lg" alt="Обложка трека" width="76" height="76" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='76' height='76' viewBox='0 0 24 24' fill='none' stroke='%238c9ab3' stroke-width='1.5'%3E%3Crect width='24' height='24' fill='%231a2233'/%3E%3Cpath d='M9 18V5l12-2v13'/%3E%3Ccircle cx='6' cy='18' r='3'/%3E%3Ccircle cx='18' cy='16' r='3'/%3E%3C/svg%3E" />
+                                    <div class="now-meta">
+                                        <div class="now-title" id="sp-title">—</div>
+                                        <div class="now-artist" id="sp-artist">—</div>
+                                        <div class="text-muted small-meta" id="sp-index-label">Трек 0 из 0</div>
+                                    </div>
+                                </div>
+
+                                <div class="progress-wrap">
+                                    <div class="progress-track"><div class="progress-fill" id="sp-bar"></div></div>
+                                    <div class="progress-times">
+                                        <span id="sp-elapsed">00:00</span>
+                                        <span id="sp-duration">00:00</span>
+                                    </div>
+                                </div>
+
+                                <div class="player-controls">
+                                    <button type="button" class="btn btn-secondary sp-cmd" data-action="prev">Предыдущий</button>
+                                    <button type="button" class="btn btn-spotify sp-cmd" data-action="next">Следующий</button>
+                                </div>
+
+                                <div class="preset-row">
+                                    <button type="button" class="btn-chip sp-mode-btn" data-mode="sequence">По порядку</button>
+                                    <button type="button" class="btn-chip sp-mode-btn" data-mode="shuffle">Вперемешку</button>
+                                    <button type="button" class="btn-chip sp-mode-btn" data-mode="repeat_one">Зациклить 1 трек</button>
+                                </div>
+                            </article>
+
+                            <article class="card">
+                                <h2>Загрузить плейлист или альбом Spotify</h2>
+                                <form id="sp-load-form" class="stack-sm">
+                                    <div class="field">
+                                        <label for="sp-load-url">Ссылка на плейлист, альбом или трек Spotify</label>
+                                        <input id="sp-load-url" type="url" placeholder="https://open.spotify.com/playlist/... или /album/..." required />
+                                    </div>
+                                    <button type="submit" class="btn btn-primary">Заменить весь список треков</button>
+                                </form>
+
+                                <hr class="divider" />
+
+                                <h3>Добавить один трек в конец</h3>
+                                <form id="sp-add-url-form" class="inline-form">
+                                    <label class="sr-only" for="sp-track-url">Ссылка на трек Spotify</label>
+                                    <input id="sp-track-url" type="url" placeholder="https://open.spotify.com/track/..." />
+                                    <button type="submit" class="btn btn-spotify">Добавить</button>
+                                </form>
+
+                                <details class="details-box">
+                                    <summary>Добавить свой кастомный трек вручную</summary>
+                                    <form id="sp-add-manual-form" class="stack-sm">
+                                        <div class="grid-inputs">
+                                            <div class="field">
+                                                <label for="sp-man-title">Название песни</label>
+                                                <input id="sp-man-title" type="text" placeholder="Название" required />
+                                            </div>
+                                            <div class="field">
+                                                <label for="sp-man-artist">Исполнитель</label>
+                                                <input id="sp-man-artist" type="text" placeholder="Исполнитель" required />
+                                            </div>
+                                        </div>
+                                        <div class="grid-inputs">
+                                            <div class="field">
+                                                <label for="sp-man-sec">Длительность (секунд)</label>
+                                                <input id="sp-man-sec" type="number" min="15" max="3600" value="180" />
+                                            </div>
+                                            <div class="field">
+                                                <label for="sp-man-img">Cover Image ID (опционально)</label>
+                                                <input id="sp-man-img" type="text" placeholder="ab67616d00001e02..." />
+                                            </div>
+                                        </div>
+                                        <button type="submit" class="btn btn-secondary">Добавить вручную</button>
+                                    </form>
+                                </details>
+                            </article>
+                        </div>
+
+                        <article class="card">
+                            <div class="card-head">
+                                <div>
+                                    <h2>Очередь треков</h2>
+                                    <p class="text-muted" id="sp-playlist-name">—</p>
+                                </div>
+                                <input id="sp-filter" class="filter-input" type="search" placeholder="Фильтр треков..." aria-label="Фильтр треков" />
+                            </div>
+                            <div id="sp-queue-list" class="track-list"></div>
+                        </article>
+                    </div>
+                </section>
+
+                <!-- TAB: STEAM -->
+                <section id="tab-steam" class="tab-panel" hidden>
+                    <div class="grid-two">
+                        <div class="stack-md">
+                            <article class="card">
+                                <div class="card-head">
+                                    <h2>Аккаунт и управление Steam</h2>
+                                    <span id="st-badge" class="badge badge-steam">...</span>
+                                </div>
+
+                                <div class="steam-summary">
+                                    <div class="stat-box">
+                                        <span class="stat-label">Логин / SteamID</span>
+                                        <strong id="st-account-info">—</strong>
+                                    </div>
+                                    <div class="stat-box">
+                                        <span class="stat-label">Режим</span>
+                                        <strong id="st-mode-info">—</strong>
+                                    </div>
+                                </div>
+
+                                <div class="field">
+                                    <label for="st-persona">Статус профиля в Steam (при накрутке)</label>
+                                    <select id="st-persona">
+                                        <option value="online">В сети (Зелёный — показывает игру)</option>
+                                        <option value="invisible">Невидимка (Друзья не видят, но часы идут!)</option>
+                                        <option value="away">Нет на месте (Жёлтый значок)</option>
+                                        <option value="busy">Не беспокоить</option>
+                                    </select>
+                                </div>
+
+                                <div class="btn-row">
+                                    <button type="button" id="st-pause-btn" class="btn btn-secondary">Пауза накрутки</button>
+                                    <button type="button" id="st-resume-btn" class="btn btn-primary">Возобновить накрутку</button>
+                                    <button type="button" id="st-relogin-btn" class="btn btn-ghost">Перезайти (/relogin)</button>
+                                </div>
+
+                                <hr class="divider" />
+
+                                <form id="st-guard-form" class="stack-sm">
+                                    <div class="field">
+                                        <label for="st-guard-code">Ввод кода Steam Guard (2FA)</label>
+                                        <div class="inline-form">
+                                            <input id="st-guard-code" type="text" maxlength="10" placeholder="5 символов, напр. QHYQ7" />
+                                            <button type="submit" class="btn btn-warning">Отправить код</button>
+                                        </div>
+                                        <p class="field-hint" id="st-guard-hint">Статус: не запрашивается</p>
+                                    </div>
+                                </form>
+
+                                <details class="details-box">
+                                    <summary>Постоянный STEAM_REFRESH_TOKEN (для сохранения в Render Env)</summary>
+                                    <div class="stack-sm">
+                                        <p class="text-muted">Сохрани этот токен в Environment на Render как <code>STEAM_REFRESH_TOKEN</code>, чтобы при перезапусках сервера Steam не спрашивал Guard.</p>
+                                        <div class="btn-row">
+                                            <button type="button" id="st-fetch-token-btn" class="btn btn-secondary btn-sm">Показать и скопировать токен</button>
+                                        </div>
+                                        <textarea id="st-token-box" class="mono-area" rows="3" readonly hidden aria-label="Steam Refresh Token"></textarea>
+                                    </div>
+                                </details>
+                            </article>
+
+                            <article class="card">
+                                <h2>Добавить игру в накрутку Steam</h2>
+                                <p class="text-muted">Можно накручивать до 32 игр одновременно (игры должны быть на аккаунте или Free-to-Play).</p>
+
+                                <form id="st-search-form" class="inline-form">
+                                    <label class="sr-only" for="st-search-q">Поиск в Steam Store</label>
+                                    <input id="st-search-q" type="text" placeholder="Поиск игры в Steam (например: Dota 2, Rust, Apex)..." />
+                                    <button type="submit" class="btn btn-secondary">Найти</button>
+                                </form>
+
+                                <div id="st-search-results" class="search-list"></div>
+
+                                <hr class="divider" />
+
+                                <form id="st-add-id-form" class="grid-inputs">
+                                    <div class="field">
+                                        <label for="st-add-appid">Или добавить по App ID вручную</label>
+                                        <input id="st-add-appid" type="number" min="1" placeholder="Например: 730" />
+                                    </div>
+                                    <div class="field">
+                                        <label for="st-add-appname">Название (необязательно)</label>
+                                        <input id="st-add-appname" type="text" placeholder="Подтянется само из Steam" />
+                                    </div>
+                                    <button type="submit" class="btn btn-primary">Добавить ID</button>
+                                </form>
+                            </article>
+                        </div>
+
+                        <article class="card">
+                            <div class="card-head">
+                                <div>
+                                    <h2>Набор игр для накрутки</h2>
+                                    <p class="text-muted" id="st-apps-subtitle">Выбрано 0 из 32</p>
+                                </div>
+                                <button type="button" id="st-save-apps-btn" class="btn btn-primary">Применить и запустить</button>
+                            </div>
+                            <div id="st-games-grid" class="steam-games-grid"></div>
+                        </article>
+                    </div>
+                </section>
+
+                <!-- TAB: SYSTEM & LOGS -->
+                <section id="tab-system" class="tab-panel" hidden>
+                    <div class="stack-md">
+                        <article class="card">
+                            <div class="card-head">
+                                <h2>Резервная копия и Render Environment</h2>
+                            </div>
+                            <p class="text-muted">Render Free стирает локальные файлы контейнера при новой сборке кода. Выгрузи бэкап настроек в один клик или скопируй переменные для постоянного сохранения в Render.</p>
+                            <div class="btn-row">
+                                <button type="button" id="sys-export-btn" class="btn btn-primary">Скачать бэкап (.json)</button>
+                                <label class="btn btn-secondary file-btn">
+                                    Загрузить бэкап (.json)
+                                    <input type="file" id="sys-import-input" accept=".json,application/json" hidden />
+                                </label>
+                                <button type="button" id="sys-copy-env-btn" class="btn btn-ghost">Сгенерировать переменные Render Env</button>
+                            </div>
+                            <textarea id="sys-env-preview" class="mono-area" rows="5" readonly hidden aria-label="Переменные окружения для Render"></textarea>
+                        </article>
+
+                        <article class="card">
+                            <div class="card-head">
+                                <h2>Живая консоль сервера</h2>
+                                <div class="btn-row">
+                                    <button type="button" id="logs-refresh-btn" class="btn btn-secondary btn-sm">Обновить</button>
+                                    <button type="button" id="logs-clear-btn" class="btn btn-ghost btn-sm">Очистить</button>
+                                </div>
+                            </div>
+                            <pre id="logs-output" class="console-box">Загрузка логов...</pre>
+                        </article>
+                    </div>
+                </section>
+            </main>
+        </div>
+    </div>
+
+    <script src="/app.js"></script>
+</body>
+</html>
