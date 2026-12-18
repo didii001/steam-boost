@@ -236,6 +236,7 @@ function scheduleNextTrack() {
         clearTimeout(spotifyTrackTimer);
         spotifyTrackTimer = null;
     }
+    if (!discordConnected || !discordWs || discordWs.readyState !== WebSocket.OPEN) return;
     const current = getCurrentSpotifyTrack();
     if (!current || !runtime.discord.enabled || !runtime.discord.spotifyEnabled) return;
 
@@ -252,7 +253,7 @@ function scheduleNextTrack() {
 }
 
 function sendCleanActivity() {
-    if (!discordWs || discordWs.readyState !== WebSocket.OPEN) return;
+    if (!discordConnected || !discordWs || discordWs.readyState !== WebSocket.OPEN) return;
 
     const activities = [];
 
