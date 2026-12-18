@@ -1,4 +1,5 @@
 const path = require('path');
+const crypto = require('crypto');
 const express = require('express');
 const SteamUser = require('steam-user');
 const SteamTotp = require('steam-totp');
@@ -128,17 +129,53 @@ function maskSecret(val) {
 }
 
 // --- 3. DISCORD & SPOTIFY CLOUD ENGINE ---
+const DISCORD_GATEWAY_VERSION = 9;
+const DISCORD_CHROME_VERSION = '131.0.0.0';
+const DISCORD_CHROME_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${DISCORD_CHROME_VERSION} Safari/537.36`;
+const DISCORD_BUILD_FALLBACK = 697750;
+const discordLaunchId = crypto.randomUUID();
+let cachedDiscordBuildNumber = DISCORD_BUILD_FALLBACK;
+let lastDiscordBuildFetchMs = 0;
+
 let discordWs = null;
 let discordUser = null;
 let discordUserId = '939921598801125426';
 let discordConnected = false;
 let discordAuthFailed = false;
 let lastDiscordError = null;
+let heartbeatJitterTimer = null;
 let heartbeatTimer = null;
 let keepAliveTimer = null;
 let discordReconnectTimer = null;
 let spotifyTrackTimer = null;
 let lastSeq = null;
+let discordAttemptId = 0;
+let lastReadyAt = 0;
+let consecutive4003 = 0;
+
+async function getDiscordClientBuildNumber() {
+    const now = Date.now();
+    if (now - lastDiscordBuildFetchMs < 6 * 60 * 60 * 1000 && cachedDiscordBuildNumber) {
+        return cachedDiscordBuildNumber;
+    }
+    try {
+        const res = await fetch('https://discord.com/app', {
+            headers: { 'User-Agent': DISCORD_CHROME_UA },
+            signal: AbortSignal.timeout(3500)
+        });
+        if (res.ok) {
+            const html = await res.text();
+            const match = html.match(/"BUILD_NUMBER":"(\d{5,7})"/);
+            if (match) {
+                cachedDiscordBuildNumber = parseInt(match[1], 10);
+                lastDiscordBuildFetchMs = now;
+            }
+        }
+    } catch (err) {
+        console.warn(`[Discord] Could not refresh live build number, using ${cachedDiscordBuildNumber}: ${err.message}`);
+    }
+    return cachedDiscordBuildNumber;
+}
 
 // Track playback timestamps for smooth live progress bar and instant skip/jump
 let trackStartMs = Date.now();
@@ -322,10 +359,13 @@ function sendCleanActivity() {
 }
 
 function stopDiscordConnection() {
+    discordAttemptId += 1;
+    if (heartbeatJitterTimer) { clearTimeout(heartbeatJitterTimer); heartbeatJitterTimer = null; }
     if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
     if (keepAliveTimer) { clearInterval(keepAliveTimer); keepAliveTimer = null; }
     if (discordReconnectTimer) { clearTimeout(discordReconnectTimer); discordReconnectTimer = null; }
     if (spotifyTrackTimer) { clearTimeout(spotifyTrackTimer); spotifyTrackTimer = null; }
+    lastSeq = null;
 
     const prevWs = discordWs;
     discordWs = null;
@@ -335,8 +375,9 @@ function stopDiscordConnection() {
     }
 }
 
-function startDiscordPresence() {
+async function startDiscordPresence() {
     stopDiscordConnection();
+    const attemptId = discordAttemptId;
 
     const token = getActiveDiscordToken();
     if (!token) {
@@ -349,9 +390,25 @@ function startDiscordPresence() {
     lastDiscordError = null;
     console.log('[Discord] Connecting to Discord Gateway...');
 
+    const clientBuildNumber = await getDiscordClientBuildNumber();
+    if (attemptId !== discordAttemptId) return;
+
+    const gatewayUrl = (process.env.DISCORD_GATEWAY_URL || `wss://gateway.discord.gg/?encoding=json&v=${DISCORD_GATEWAY_VERSION}`).trim();
+    const wsOptions = {
+        headers: {
+            Origin: 'https://discord.com',
+            'User-Agent': DISCORD_CHROME_UA,
+            'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7'
+        }
+    };
+
     let ws;
     try {
-        ws = new WebSocket('wss://gateway.discord.gg/?v=10&encoding=json');
+        try {
+            ws = new WebSocket(gatewayUrl, wsOptions);
+        } catch {
+            ws = new WebSocket(gatewayUrl);
+        }
         discordWs = ws;
     } catch (err) {
         lastDiscordError = err.message;
@@ -369,40 +426,82 @@ function startDiscordPresence() {
         if (discordWs !== ws) return;
         try {
             const data = JSON.parse(event.data);
-            if (data.s) lastSeq = data.s;
+            if (data.s !== null && data.s !== undefined) lastSeq = data.s;
+
+            if (data.op === 1) {
+                if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ op: 1, d: lastSeq }));
+                }
+                return;
+            }
+
+            if (data.op === 11) {
+                if (discordConnected && lastReadyAt > 0 && Date.now() - lastReadyAt > 15000) {
+                    consecutive4003 = 0;
+                }
+                return;
+            }
 
             if (data.op === 10) {
                 const interval = data.d.heartbeat_interval;
-                console.log(`[Discord] Received Hello. Heartbeat interval: ${interval}ms`);
+                console.log(`[Discord] Received Hello. Heartbeat interval: ${interval}ms (build ${clientBuildNumber})`);
 
-                if (heartbeatTimer) clearInterval(heartbeatTimer);
-                heartbeatTimer = setInterval(() => {
+                const sendHeartbeat = () => {
                     if (discordWs === ws && ws.readyState === WebSocket.OPEN) {
                         ws.send(JSON.stringify({ op: 1, d: lastSeq }));
                     }
-                }, interval);
+                };
+
+                if (heartbeatJitterTimer) clearTimeout(heartbeatJitterTimer);
+                if (heartbeatTimer) clearInterval(heartbeatTimer);
+                const firstDelay = Math.max(1000, Math.floor(interval * (0.25 + Math.random() * 0.5)));
+                heartbeatJitterTimer = setTimeout(() => {
+                    heartbeatJitterTimer = null;
+                    sendHeartbeat();
+                    if (discordWs === ws && ws.readyState === WebSocket.OPEN) {
+                        heartbeatTimer = setInterval(sendHeartbeat, interval);
+                    }
+                }, firstDelay);
 
                 ws.send(JSON.stringify({
                     op: 2,
                     d: {
                         token,
-                        capabilities: 16381,
+                        capabilities: 1767421,
                         properties: {
                             os: 'Windows',
-                            browser: 'Discord Client',
-                            device: 'desktop'
+                            browser: 'Chrome',
+                            device: '',
+                            system_locale: 'ru-RU',
+                            has_client_mods: false,
+                            browser_user_agent: DISCORD_CHROME_UA,
+                            browser_version: DISCORD_CHROME_VERSION,
+                            os_version: '10',
+                            referrer: '',
+                            referring_domain: '',
+                            referrer_current: '',
+                            referring_domain_current: '',
+                            release_channel: 'stable',
+                            client_build_number: clientBuildNumber,
+                            client_event_source: null,
+                            client_launch_id: discordLaunchId
                         },
                         presence: {
                             status: runtime.discord.status || 'online',
                             since: 0,
-                            afk: false,
+                            afk: runtime.discord.status === 'idle',
                             activities: []
+                        },
+                        compress: false,
+                        client_state: {
+                            guild_versions: {}
                         }
                     }
                 }));
             }
 
             if (data.t === 'READY') {
+                lastReadyAt = Date.now();
                 discordConnected = true;
                 discordAuthFailed = false;
                 lastDiscordError = null;
@@ -418,7 +517,10 @@ function startDiscordPresence() {
 
                 if (keepAliveTimer) clearInterval(keepAliveTimer);
                 keepAliveTimer = setInterval(() => {
-                    if (discordWs === ws) sendCleanActivity();
+                    if (discordWs === ws) {
+                        if (Date.now() - lastReadyAt > 30000) consecutive4003 = 0;
+                        sendCleanActivity();
+                    }
                 }, 5 * 60 * 1000);
             }
 
@@ -439,17 +541,37 @@ function startDiscordPresence() {
     ws.onclose = (event) => {
         if (discordWs !== ws) return;
         discordConnected = false;
+        if (heartbeatJitterTimer) { clearTimeout(heartbeatJitterTimer); heartbeatJitterTimer = null; }
         if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
         if (keepAliveTimer) { clearInterval(keepAliveTimer); keepAliveTimer = null; }
         if (spotifyTrackTimer) { clearTimeout(spotifyTrackTimer); spotifyTrackTimer = null; }
 
         if (event.code === 4004) {
+            consecutive4003 = 0;
             discordAuthFailed = true;
             lastDiscordError = 'Ошибка 4004: Токен Discord отклонён (Authentication failed). Обновите токен в панели.';
             console.error(`[Discord] ${lastDiscordError} Авто-переподключение остановлено до замены токена.`);
             return;
         }
 
+        if (event.code === 4003) {
+            consecutive4003 += 1;
+            const quickRevoke = lastReadyAt > 0 && (Date.now() - lastReadyAt < 10000);
+            if (consecutive4003 >= 3) {
+                discordAuthFailed = true;
+                lastDiscordError = 'Код 4003: Discord отклонил облачную сессию (IP/регион). Используйте токен из окна Инкогнито браузера (желательно через US VPN) и вставьте новый токен.';
+                console.error(`[Discord] ${lastDiscordError} Авто-переподключение остановлено.`);
+                return;
+            }
+            lastDiscordError = quickRevoke
+                ? 'Код 4003 сразу после входа: Discord сбросил сессию. Проверка через 15с...'
+                : `Отключено (код 4003: ${event.reason || 'Not authenticated.'})`;
+            console.warn(`[Discord] Connection closed (code: 4003, quickRevoke: ${quickRevoke}, attempt: ${consecutive4003}). Reconnecting in 15s...`);
+            discordReconnectTimer = setTimeout(startDiscordPresence, 15000);
+            return;
+        }
+
+        consecutive4003 = 0;
         lastDiscordError = `Отключено (код ${event.code}: ${event.reason || 'сетевой разрыв'})`;
         console.warn(`[Discord] Connection closed (code: ${event.code}, reason: ${event.reason || 'None'}). Reconnecting in 15s...`);
         discordReconnectTimer = setTimeout(startDiscordPresence, 15000);
@@ -904,6 +1026,7 @@ app.post('/api/discord/token', auth.requireAuth, (req, res) => {
     }
     runtime.discord.tokenOverride = token;
     runtime.discord.envTokenHash = hashValue(ENV_DISCORD_TOKEN);
+    consecutive4003 = 0;
     persistConfig();
     console.log(`[Discord:Panel] Hot-swapped Discord token (${maskSecret(token)}). Reconnecting...`);
     startDiscordPresence();
@@ -911,6 +1034,7 @@ app.post('/api/discord/token', auth.requireAuth, (req, res) => {
 });
 
 app.post('/api/discord/reconnect', auth.requireAuth, (req, res) => {
+    consecutive4003 = 0;
     console.log('[Discord:Panel] Manual reconnect requested.');
     startDiscordPresence();
     res.json({ ok: true, state: buildAdminState() });
