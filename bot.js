@@ -8,7 +8,8 @@ const readline = require('readline');
 const auth = require('./lib/auth');
 const spotifyLib = require('./lib/spotify');
 const { DISCORD_GAME_PRESETS, KNOWN_STEAM_GAMES } = require('./lib/presets');
-const { hashValue, loadRuntimeConfig, saveRuntimeConfig } = require('./lib/store');
+const store = require('./lib/store');
+const { hashValue, loadRuntimeConfig, saveRuntimeConfig } = store;
 
 // --- 1. LOGGING BUFFER (never stores raw secrets) ---
 const recentLogs = [];
@@ -56,11 +57,18 @@ try {
     fallbackTracks = [];
 }
 
-const savedConfig = loadRuntimeConfig();
+const savedDiskConfig = loadRuntimeConfig();
+const envPortableConfig = store.decodePortableConfig(process.env.CLOUDDECK_CONFIG_B64);
+const savedConfig = savedDiskConfig || envPortableConfig;
+let configSource = savedDiskConfig ? 'disk' : (envPortableConfig ? 'env-b64' : 'defaults');
+let lastRemoteSyncAt = null;
+let lastRemoteError = null;
+let remoteSaveTimer = null;
+
 const envTokenHash = hashValue(ENV_DISCORD_TOKEN);
 const useSavedTokenOverride =
-    savedConfig?.discord?.tokenOverride &&
-    savedConfig?.discord?.envTokenHash === envTokenHash;
+    savedDiskConfig?.discord?.tokenOverride &&
+    savedDiskConfig?.discord?.envTokenHash === envTokenHash;
 
 const runtime = {
     discord: {
@@ -76,10 +84,10 @@ const runtime = {
             details: savedConfig?.discord?.game?.details || '',
             state: savedConfig?.discord?.game?.state || ''
         },
-        startTime: typeof savedConfig?.discord?.startTime === 'number'
+        startTime: typeof savedConfig?.discord?.startTime === 'number' && savedConfig.discord.startTime >= 1000
             ? savedConfig.discord.startTime
-            : Date.now() - Math.round(ENV_DISCORD_OFFSET_HOURS * 3600 * 1000),
-        tokenOverride: useSavedTokenOverride ? savedConfig.discord.tokenOverride : '',
+            : Math.max(1000, Date.now() - Math.round(ENV_DISCORD_OFFSET_HOURS * 3600 * 1000)),
+        tokenOverride: useSavedTokenOverride ? savedDiskConfig.discord.tokenOverride : '',
         envTokenHash
     },
     spotify: {
@@ -106,7 +114,93 @@ const runtime = {
     }
 };
 
-function persistConfig() {
+function buildExportableConfig() {
+    return {
+        exportedAt: new Date().toISOString(),
+        discord: {
+            enabled: runtime.discord.enabled,
+            gameEnabled: runtime.discord.gameEnabled,
+            spotifyEnabled: runtime.discord.spotifyEnabled,
+            status: runtime.discord.status,
+            game: runtime.discord.game,
+            startTime: runtime.discord.startTime
+        },
+        spotify: {
+            playlistId: runtime.spotify.playlistId,
+            playlistName: runtime.spotify.playlistName,
+            mode: runtime.spotify.mode,
+            customQueue: runtime.spotify.customQueue,
+            tracks: runtime.spotify.tracks,
+            currentIndex: runtime.spotify.currentIndex
+        },
+        steam: {
+            enabled: runtime.steam.enabled,
+            persona: runtime.steam.persona,
+            appIds: runtime.steam.appIds,
+            appNames: runtime.steam.appNames
+        }
+    };
+}
+
+function applyNonSecretConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object') return;
+    if (cfg.discord) {
+        if (typeof cfg.discord.enabled === 'boolean') runtime.discord.enabled = cfg.discord.enabled;
+        if (typeof cfg.discord.gameEnabled === 'boolean') runtime.discord.gameEnabled = cfg.discord.gameEnabled;
+        if (typeof cfg.discord.spotifyEnabled === 'boolean') runtime.discord.spotifyEnabled = cfg.discord.spotifyEnabled;
+        if (['online', 'idle', 'dnd', 'invisible'].includes(cfg.discord.status)) runtime.discord.status = cfg.discord.status;
+        if (cfg.discord.game && typeof cfg.discord.game === 'object') {
+            runtime.discord.game = { ...runtime.discord.game, ...cfg.discord.game };
+        }
+        if (typeof cfg.discord.startTime === 'number' && cfg.discord.startTime >= 1000) {
+            runtime.discord.startTime = cfg.discord.startTime;
+        }
+    }
+
+    if (cfg.spotify && Array.isArray(cfg.spotify.tracks) && cfg.spotify.tracks.length > 0) {
+        runtime.spotify.playlistId = cfg.spotify.playlistId || runtime.spotify.playlistId;
+        runtime.spotify.playlistName = cfg.spotify.playlistName || runtime.spotify.playlistName;
+        if (['sequence', 'shuffle', 'repeat_one'].includes(cfg.spotify.mode)) runtime.spotify.mode = cfg.spotify.mode;
+        runtime.spotify.tracks = cfg.spotify.tracks;
+        runtime.spotify.customQueue = Boolean(cfg.spotify.customQueue ?? true);
+        const idx = Number.isInteger(cfg.spotify.currentIndex) ? cfg.spotify.currentIndex : 0;
+        runtime.spotify.currentIndex = Math.max(0, Math.min(idx, runtime.spotify.tracks.length - 1));
+    }
+
+    if (cfg.steam && Array.isArray(cfg.steam.appIds) && cfg.steam.appIds.length > 0) {
+        if (typeof cfg.steam.enabled === 'boolean') runtime.steam.enabled = cfg.steam.enabled;
+        if (['online', 'busy', 'away', 'invisible'].includes(cfg.steam.persona)) runtime.steam.persona = cfg.steam.persona;
+        runtime.steam.appIds = parseAppIdList(cfg.steam.appIds.join(','));
+        if (cfg.steam.appNames && typeof cfg.steam.appNames === 'object') {
+            runtime.steam.appNames = { ...runtime.steam.appNames, ...cfg.steam.appNames };
+        }
+    }
+}
+
+function scheduleRemoteSave() {
+    const backend = store.getRemoteBackendName();
+    if (!backend) return;
+    if (remoteSaveTimer) clearTimeout(remoteSaveTimer);
+    remoteSaveTimer = setTimeout(async () => {
+        remoteSaveTimer = null;
+        try {
+            const ok = await store.saveRemoteConfig(buildExportableConfig());
+            if (ok) {
+                lastRemoteSyncAt = Date.now();
+                lastRemoteError = null;
+                configSource = backend;
+            }
+        } catch (err) {
+            lastRemoteError = err.message;
+            console.warn(`[Store:Remote] Sync failed (${backend}): ${err.message}`);
+        }
+    }, 1200);
+}
+
+function persistConfig({ fromTrackAdvance = false } = {}) {
+    if (!fromTrackAdvance && (configSource === 'defaults' || configSource === 'env-b64')) {
+        configSource = 'disk';
+    }
     saveRuntimeConfig({
         discord: runtime.discord,
         spotify: {
@@ -119,6 +213,7 @@ function persistConfig() {
         },
         steam: runtime.steam
     });
+    if (!fromTrackAdvance) scheduleRemoteSave();
 }
 
 function maskSecret(val) {
@@ -205,7 +300,7 @@ function syncInitialTrackTiming() {
 
 syncInitialTrackTiming();
 
-function advanceTrack(step = 1, explicitIndex = null, skipPersist = false) {
+function advanceTrack(step = 1, explicitIndex = null, skipPersist = false, fromTrackAdvance = false) {
     const len = runtime.spotify.tracks.length;
     if (len === 0) return null;
 
@@ -227,7 +322,7 @@ function advanceTrack(step = 1, explicitIndex = null, skipPersist = false) {
     const dur = (track && Number(track.duration) > 1000) ? Number(track.duration) : 180000;
     trackStartMs = Date.now();
     trackEndMs = trackStartMs + dur;
-    if (!skipPersist) persistConfig();
+    if (!skipPersist) persistConfig({ fromTrackAdvance });
     return {
         index: runtime.spotify.currentIndex,
         total: len,
@@ -280,9 +375,9 @@ function scheduleNextTrack() {
     const delay = Math.max(1000, current.remaining + 400);
     spotifyTrackTimer = setTimeout(() => {
         if (runtime.spotify.mode === 'repeat_one') {
-            advanceTrack(0);
+            advanceTrack(0, null, false, true);
         } else {
-            advanceTrack(1);
+            advanceTrack(1, null, false, true);
         }
         sendCleanActivity();
         scheduleNextTrack();
@@ -578,26 +673,7 @@ async function startDiscordPresence() {
     };
 }
 
-// Initial startup playlist fetch (only overrides if user hasn't edited customQueue yet)
-(async () => {
-    if (!runtime.spotify.customQueue && runtime.spotify.playlistId) {
-        try {
-            const col = await spotifyLib.loadSpotifyCollection('playlist', runtime.spotify.playlistId);
-            if (!runtime.spotify.customQueue && col.tracks.length > 0) {
-                runtime.spotify.tracks = col.tracks;
-                runtime.spotify.playlistName = col.name || runtime.spotify.playlistName;
-                syncInitialTrackTiming();
-                console.log(`[Spotify:Cloud] Loaded ${col.tracks.length} tracks from playlist ${runtime.spotify.playlistId} ("${col.name}").`);
-                sendCleanActivity();
-                scheduleNextTrack();
-            }
-        } catch (err) {
-            console.warn(`[Spotify:Cloud] Using fallback tracks.json (${err.message}).`);
-        }
-    }
-})();
-
-startDiscordPresence();
+// Deferred boot sequence: hydrates remote Gist/Upstash state before launching clients
 
 // --- 4. STEAM CLIENT INITIALIZATION ---
 const client = new SteamUser();
@@ -831,7 +907,47 @@ client.on('disconnected', (eresult, msg) => {
     scheduleReconnect(30000);
 });
 
-login();
+async function bootstrapServices() {
+    const remoteBackend = store.getRemoteBackendName();
+    if (!savedDiskConfig && remoteBackend) {
+        try {
+            const remoteCfg = await store.loadRemoteConfig();
+            if (remoteCfg) {
+                applyNonSecretConfig(remoteCfg);
+                syncInitialTrackTiming();
+                configSource = remoteBackend;
+                lastRemoteSyncAt = Date.now();
+                lastRemoteError = null;
+                persistConfig({ fromTrackAdvance: true });
+                console.log(`[Store:Remote] Restored saved Steam/Spotify/Discord settings from ${remoteBackend}.`);
+            }
+        } catch (err) {
+            lastRemoteError = err.message;
+            console.warn(`[Store:Remote] Could not load from ${remoteBackend}: ${err.message}`);
+        }
+    }
+
+    startDiscordPresence();
+    login();
+
+    if (!runtime.spotify.customQueue && runtime.spotify.playlistId) {
+        try {
+            const col = await spotifyLib.loadSpotifyCollection('playlist', runtime.spotify.playlistId);
+            if (!runtime.spotify.customQueue && col.tracks.length > 0) {
+                runtime.spotify.tracks = col.tracks;
+                runtime.spotify.playlistName = col.name || runtime.spotify.playlistName;
+                syncInitialTrackTiming();
+                console.log(`[Spotify:Cloud] Loaded ${col.tracks.length} tracks from playlist ${runtime.spotify.playlistId} ("${col.name}").`);
+                sendCleanActivity();
+                scheduleNextTrack();
+            }
+        } catch (err) {
+            console.warn(`[Spotify:Cloud] Using fallback tracks.json (${err.message}).`);
+        }
+    }
+}
+
+bootstrapServices();
 
 // --- 5. EXPRESS SERVER & REST CONTROL API ---
 const app = express();
@@ -876,6 +992,13 @@ function buildAdminState() {
         now: Date.now(),
         uptimeSeconds: Math.floor(process.uptime()),
         awaitingSteamGuard: Boolean(steamGuardCallback),
+        persistence: {
+            source: configSource,
+            remoteBackend: store.getRemoteBackendName(),
+            hasEnvBackup: Boolean(process.env.CLOUDDECK_CONFIG_B64),
+            lastRemoteSyncAt,
+            lastRemoteError
+        },
         discord: {
             connected: discordConnected,
             authFailed: discordAuthFailed,
@@ -976,13 +1099,24 @@ app.post('/api/logs/clear', auth.requireAuth, (req, res) => {
 });
 
 // --- DISCORD API ---
-app.post('/api/discord/timer', auth.requireAuth, (req, res) => {
-    const hours = Math.max(0, Number(req.body?.hours) || 0);
-    const minutes = Math.max(0, Number(req.body?.minutes) || 0);
-    const seconds = Math.max(0, Number(req.body?.seconds) || 0);
+function computeDiscordStartTime(rawHours, rawMinutes, rawSeconds) {
+    const hours = Math.max(0, Number(rawHours) || 0);
+    const minutes = Math.max(0, Number(rawMinutes) || 0);
+    const seconds = Math.max(0, Number(rawSeconds) || 0);
     const totalMs = Math.round((hours * 3600 + minutes * 60 + seconds) * 1000);
+    // Discord ignores falsy 0 or negative timestamps; clamp to 1s after Unix epoch (~499k hours max).
+    const startTime = Math.max(1000, Date.now() - totalMs);
+    return { hours, minutes, seconds, startTime };
+}
 
-    runtime.discord.startTime = Date.now() - totalMs;
+app.post('/api/discord/timer', auth.requireAuth, (req, res) => {
+    const { hours, minutes, seconds, startTime } = computeDiscordStartTime(
+        req.body?.hours,
+        req.body?.minutes,
+        req.body?.seconds
+    );
+
+    runtime.discord.startTime = startTime;
     persistConfig();
     sendCleanActivity();
     console.log(`[Discord:Panel] Game timer set to ${hours}h ${minutes}m ${seconds}s.`);
@@ -1363,61 +1497,25 @@ app.get('/api/steam/refresh-token', auth.requireAuth, (req, res) => {
 
 // --- BACKUP EXPORT / IMPORT ---
 app.get('/api/export', auth.requireAuth, (req, res) => {
-    const safeExport = {
-        exportedAt: new Date().toISOString(),
-        discord: {
-            enabled: runtime.discord.enabled,
-            gameEnabled: runtime.discord.gameEnabled,
-            spotifyEnabled: runtime.discord.spotifyEnabled,
-            status: runtime.discord.status,
-            game: runtime.discord.game,
-            startTime: runtime.discord.startTime
-        },
-        spotify: {
-            playlistId: runtime.spotify.playlistId,
-            playlistName: runtime.spotify.playlistName,
-            mode: runtime.spotify.mode,
-            tracks: runtime.spotify.tracks
-        },
-        steam: {
-            enabled: runtime.steam.enabled,
-            persona: runtime.steam.persona,
-            appIds: runtime.steam.appIds,
-            appNames: runtime.steam.appNames
-        }
-    };
-    res.json({ ok: true, config: safeExport });
+    const safeExport = buildExportableConfig();
+    res.json({
+        ok: true,
+        config: safeExport,
+        envB64: store.encodePortableConfig(safeExport)
+    });
 });
 
-app.post('/api/import', auth.requireAuth, (req, res) => {
+app.post('/api/import', auth.requireAuth, async (req, res) => {
     const cfg = req.body?.config || req.body;
     if (!cfg || typeof cfg !== 'object') {
         return res.status(400).json({ ok: false, error: 'Некорректный JSON конфигурации.' });
     }
 
-    if (cfg.discord) {
-        if (typeof cfg.discord.enabled === 'boolean') runtime.discord.enabled = cfg.discord.enabled;
-        if (typeof cfg.discord.gameEnabled === 'boolean') runtime.discord.gameEnabled = cfg.discord.gameEnabled;
-        if (typeof cfg.discord.spotifyEnabled === 'boolean') runtime.discord.spotifyEnabled = cfg.discord.spotifyEnabled;
-        if (['online', 'idle', 'dnd', 'invisible'].includes(cfg.discord.status)) runtime.discord.status = cfg.discord.status;
-        if (cfg.discord.game) runtime.discord.game = { ...runtime.discord.game, ...cfg.discord.game };
-        if (typeof cfg.discord.startTime === 'number') runtime.discord.startTime = cfg.discord.startTime;
-    }
+    applyNonSecretConfig(cfg);
+    syncInitialTrackTiming();
 
-    if (cfg.spotify && Array.isArray(cfg.spotify.tracks)) {
-        runtime.spotify.playlistId = cfg.spotify.playlistId || runtime.spotify.playlistId;
-        runtime.spotify.playlistName = cfg.spotify.playlistName || runtime.spotify.playlistName;
-        if (['sequence', 'shuffle', 'repeat_one'].includes(cfg.spotify.mode)) runtime.spotify.mode = cfg.spotify.mode;
-        runtime.spotify.tracks = cfg.spotify.tracks;
-        runtime.spotify.customQueue = true;
-        advanceTrack(0, 0);
-    }
-
-    if (cfg.steam && Array.isArray(cfg.steam.appIds)) {
-        if (typeof cfg.steam.enabled === 'boolean') runtime.steam.enabled = cfg.steam.enabled;
-        if (['online', 'busy', 'away', 'invisible'].includes(cfg.steam.persona)) runtime.steam.persona = cfg.steam.persona;
-        runtime.steam.appIds = parseAppIdList(cfg.steam.appIds.join(','));
-        if (cfg.steam.appNames) runtime.steam.appNames = { ...runtime.steam.appNames, ...cfg.steam.appNames };
+    if (client.steamID && runtime.steam.appIds.length > 0) {
+        try { await client.requestFreeLicense(runtime.steam.appIds); } catch {}
         startBooster();
     }
 
@@ -1441,11 +1539,12 @@ app.get('/relogin', auth.requireAuth, (req, res) => {
 });
 
 app.get('/set-time', auth.requireAuth, (req, res) => {
-    const hours = parseFloat(req.query.hours || '0') || 0;
-    const minutes = parseFloat(req.query.minutes || '0') || 0;
-    const seconds = parseFloat(req.query.seconds || '0') || 0;
-    const totalMs = Math.round((hours * 3600 + minutes * 60 + seconds) * 1000);
-    runtime.discord.startTime = Date.now() - totalMs;
+    const { hours, minutes, seconds, startTime } = computeDiscordStartTime(
+        req.query.hours,
+        req.query.minutes,
+        req.query.seconds
+    );
+    runtime.discord.startTime = startTime;
     persistConfig();
     sendCleanActivity();
     res.json({ ok: true, message: `Timer set to ${hours}h ${minutes}m ${seconds}s`, startTime: runtime.discord.startTime });

@@ -583,6 +583,11 @@ input:focus, select:focus, textarea:focus {
   border-color: rgba(239, 68, 68, 0.45);
 }
 
+.alert-banner.is-info {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
 .alert-body p {
   font-size: 0.875rem;
   color: var(--text-secondary);

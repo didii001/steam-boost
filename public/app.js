@@ -16,6 +16,68 @@ let trackFilter = '';
 let draftSteamIds = [];
 let steamDirty = false;
 let discordFormInitialized = false;
+let restoreBannerDismissed = false;
+
+const AUTOSAVE_VAULT_KEY = 'clouddeck_vault_v1';
+
+function buildBrowserSnapshot(state) {
+    return {
+        exportedAt: new Date().toISOString(),
+        discord: {
+            enabled: state.discord.enabled,
+            gameEnabled: state.discord.gameEnabled,
+            spotifyEnabled: state.discord.spotifyEnabled,
+            status: state.discord.status,
+            game: state.discord.game,
+            startTime: state.discord.startTime
+        },
+        spotify: {
+            playlistId: state.spotify.playlistId,
+            playlistName: state.spotify.playlistName,
+            mode: state.spotify.mode,
+            tracks: state.spotify.tracks
+        },
+        steam: {
+            enabled: state.steam.enabled,
+            persona: state.steam.persona,
+            appIds: state.steam.appIds,
+            appNames: state.steam.appNames
+        }
+    };
+}
+
+function saveBrowserVault(state) {
+    try {
+        if (!state || !state.persistence || state.persistence.source === 'defaults') return;
+        const snap = buildBrowserSnapshot(state);
+        localStorage.setItem(AUTOSAVE_VAULT_KEY, JSON.stringify(snap));
+    } catch {}
+}
+
+function readBrowserVault() {
+    try {
+        const raw = localStorage.getItem(AUTOSAVE_VAULT_KEY);
+        return raw ? JSON.parse(raw) : null;
+    } catch {
+        return null;
+    }
+}
+
+function snapshotsDiffer(vaultCfg, serverState) {
+    if (!vaultCfg || !serverState) return false;
+    const vApps = JSON.stringify(vaultCfg.steam?.appIds || []);
+    const sApps = JSON.stringify(serverState.steam?.appIds || []);
+    if (vApps !== sApps) return true;
+
+    const vTracks = JSON.stringify((vaultCfg.spotify?.tracks || []).map((t) => `${t.trackId || ''}:${t.title || ''}`));
+    const sTracks = JSON.stringify((serverState.spotify?.tracks || []).map((t) => `${t.trackId || ''}:${t.title || ''}`));
+    if (vTracks !== sTracks) return true;
+
+    if ((vaultCfg.discord?.game?.name || '') !== (serverState.discord?.game?.name || '')) return true;
+    if (Boolean(vaultCfg.discord?.spotifyEnabled) !== Boolean(serverState.discord?.spotifyEnabled)) return true;
+    if (Math.abs(Number(vaultCfg.discord?.startTime || 0) - Number(serverState.discord?.startTime || 0)) > 600000) return true;
+    return false;
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -202,6 +264,40 @@ function renderState(state) {
     $('alert-discord-auth').hidden = !state.discord.authFailed;
     if (state.discord.lastError) {
         $('alert-discord-text').textContent = state.discord.lastError;
+    }
+
+    // Browser Auto-Vault & Restart Recovery Banner
+    saveBrowserVault(state);
+    const vaultCfg = readBrowserVault();
+    const shouldOfferRestore =
+        !restoreBannerDismissed &&
+        state.persistence?.source === 'defaults' &&
+        snapshotsDiffer(vaultCfg, state);
+    const restoreBanner = $('alert-restore-backup');
+    if (restoreBanner) {
+        restoreBanner.hidden = !shouldOfferRestore;
+        if (shouldOfferRestore && vaultCfg) {
+            const stCount = (vaultCfg.steam?.appIds || []).length;
+            const spCount = (vaultCfg.spotify?.tracks || []).length;
+            $('alert-restore-text').textContent =
+                `В браузере сохранён авто-бэкап (Steam: ${stCount} игр, Spotify: ${spCount} треков, игра: ${vaultCfg.discord?.game?.name || 'Discord'}).`;
+        }
+    }
+
+    const persistEl = $('sys-persistence-status');
+    if (persistEl && state.persistence) {
+        const srcMap = {
+            gist: 'Авто-синхронизация GitHub Gist активна',
+            upstash: 'Авто-синхронизация Upstash Redis активна',
+            'env-b64': 'Загружено из CLOUDDECK_CONFIG_B64 (Render Env)',
+            disk: 'Сохранено во временный диск контейнера (Render Free)',
+            defaults: 'Настройки по умолчанию (нет сохранённого бэкапа после рестарта)'
+        };
+        const label = srcMap[state.persistence.source] || state.persistence.source;
+        const syncNote = state.persistence.lastRemoteError
+            ? ` | Ошибка облачной синхронизации: ${state.persistence.lastRemoteError}`
+            : '';
+        persistEl.textContent = `Текущее хранилище: ${label}${syncNote}`;
     }
 
     // Overview Discord
@@ -990,21 +1086,54 @@ function bindEvents() {
         }
     });
 
-    $('sys-copy-env-btn').addEventListener('click', () => {
+    // Browser Auto-Vault Restore Banner
+    const restoreBtn = $('restore-vault-btn');
+    if (restoreBtn) {
+        restoreBtn.addEventListener('click', async () => {
+            const vault = readBrowserVault();
+            if (!vault) return;
+            try {
+                const data = await api('/api/import', { method: 'POST', body: { config: vault } });
+                steamDirty = false;
+                discordFormInitialized = false;
+                restoreBannerDismissed = false;
+                renderState(data.state);
+                showToast('Игры Steam, песни Spotify и настройки восстановлены');
+            } catch (err) {
+                showToast(`Ошибка восстановления: ${err.message}`, 'err');
+            }
+        });
+    }
+    const dismissBtn = $('dismiss-vault-btn');
+    if (dismissBtn) {
+        dismissBtn.addEventListener('click', () => {
+            restoreBannerDismissed = true;
+            const banner = $('alert-restore-backup');
+            if (banner) banner.hidden = true;
+        });
+    }
+
+    $('sys-copy-env-btn').addEventListener('click', async () => {
         if (!appState) return;
-        const offsetHours = Math.max(0, ((appState.now - appState.discord.startTime) / 3600000)).toFixed(2);
-        const lines = [
-            `STEAM_APP_IDS=${appState.steam.appIds.join(',')}`,
-            `SPOTIFY_PLAYLIST_ID=${appState.spotify.playlistId}`,
-            `DISCORD_OFFSET_HOURS=${offsetHours}`
-        ].join('\n');
-        const box = $('sys-env-preview');
-        box.hidden = false;
-        box.value = lines;
-        if (navigator.clipboard) {
-            navigator.clipboard.writeText(lines).catch(() => {});
+        try {
+            const exported = await api('/api/export');
+            const offsetHours = Math.max(0, ((appState.now - appState.discord.startTime) / 3600000)).toFixed(2);
+            const lines = [
+                `STEAM_APP_IDS=${appState.steam.appIds.join(',')}`,
+                `SPOTIFY_PLAYLIST_ID=${appState.spotify.playlistId}`,
+                `DISCORD_OFFSET_HOURS=${offsetHours}`,
+                `CLOUDDECK_CONFIG_B64=${exported.envB64}`
+            ].join('\n');
+            const box = $('sys-env-preview');
+            box.hidden = false;
+            box.value = lines;
+            if (navigator.clipboard) {
+                navigator.clipboard.writeText(lines).catch(() => {});
+            }
+            showToast('Переменные с полным бэкапом (CLOUDDECK_CONFIG_B64) скопированы');
+        } catch (err) {
+            showToast(err.message, 'err');
         }
-        showToast('Переменные сгенерированы и скопированы');
     });
 }
 
